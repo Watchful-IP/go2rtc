@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
 	"github.com/pion/rtp"
 )
 
@@ -16,26 +17,33 @@ func RepairAVCC(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 	ps := JoinNALU(sps, pps)
 
 	return func(packet *rtp.Packet) {
-		if packet == nil || len(packet.Payload) < 5 {
+		if packet == nil {
 			return
 		}
-		// Packets are shared across consumers; repair only a local header copy.
-		clone := *packet
-		packet = &clone
-		if NALUType(packet.Payload) == NALUTypeSEI {
-			size := uint64(binary.BigEndian.Uint32(packet.Payload)) + 4
-			if size >= uint64(len(packet.Payload)) {
-				return
-			}
-			packet.Payload = packet.Payload[size:]
-			if len(packet.Payload) < 5 {
-				return
-			}
-		}
-		if NALUType(packet.Payload) == NALUTypeIFrame {
-			packet.Payload = Join(ps, packet.Payload)
+		payload := annexb.NormalizeAVCC(packet.Payload, 1)
+		if len(payload) == 0 {
+			return
 		}
 
+		// FLV from FFmpeg can start with a SEI NAL unit.
+		if NALUType(payload) == NALUTypeSEI {
+			size := annexb.AVCCNALUSize(payload)
+			if size == 0 || size >= len(payload) {
+				return
+			}
+			payload = payload[size:]
+		}
+
+		prependPS := len(ps) > 0 && NALUType(payload) == NALUTypeIFrame
+		if prependPS {
+			payload = Join(ps, payload)
+		}
+
+		if prependPS || len(payload) != len(packet.Payload) {
+			clone := *packet
+			clone.Payload = payload
+			packet = &clone
+		}
 		handler(packet)
 	}
 }
