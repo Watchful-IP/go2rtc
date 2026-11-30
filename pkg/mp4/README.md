@@ -89,7 +89,7 @@ live, 6.1.2.42921 archive), live and archive (`positionMs`/`endPositionMs`), H.2
 | Audio | none seen | none seen | live MP3 (`mp4a`, OTI 0x69, 16 kHz mono); none in archive |
 | Archive gaps | kept as one long frame (3.5 s, 15 s, 30 s seen) | ≤ ~5 s kept as a long frame, ≥ ~6.7 s closed up | same as 6.1.1 |
 | Archive end | at `endPositionMs`; final frame has no duration | same | same |
-| Archive speed | 7–20× real time through the relay | same | same |
+| Archive speed | 7–23× real time through the relay | same | same |
 | Stalled reader | dropped after 10–20 s | survives 120 s | survives 120 s |
 
 Things this reader handles because of Nx: `tfxd` in place of `tfdt`, a final sample without
