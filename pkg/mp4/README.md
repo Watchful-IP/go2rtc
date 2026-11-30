@@ -59,8 +59,9 @@ where each track starts relative to the source.
   negative composition offsets. Negative offsets are lifted to zero with decode times moved
   that much earlier, as an edit list would have it; a track that would then start before
   zero starts at zero and plays that much late, and a more negative offset first seen
-  later presents the rest of the track that much later. Edit-list lead-ins hold a track
-  back; trims are ignored, as they always were.
+  later presents the rest of the track that much later. An edit-list lead-in (empty edits,
+  less the next edit's media start, as ffmpeg pairs them) holds a track back; trims are
+  ignored, as they always were.
 - Audio: AAC-LC, MP3, G.711 A-law and µ-law, mono or stereo Opus. Another audio codec or
   layout (FLAC, AC-3, surround Opus) drops that track. In the stream reader, another video
   codec (MPEG-4 Part 2, MJPEG) fails the stream with "requires ffmpeg" rather than leave it

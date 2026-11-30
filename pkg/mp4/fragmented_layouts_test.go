@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -54,6 +55,7 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		{"global sidx", "h264", []string{"-c", "copy", "-movflags", frag + "+global_sidx"}, false, 0, false},
 		{"negative composition offsets", "h264", []string{"-c", "copy", "-movflags", frag + "+negative_cts_offsets"}, true, 0, false},
 		{"negative composition offsets, fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof+negative_cts_offsets"}, true, 0.001, true},
+		{"delay_moov (an empty edit and a media start)", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov"}, false, 0, false},
 		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}, false, 0, false},
 		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}, false, 0, false},
 		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}, false, 0, false},
@@ -172,6 +174,63 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		require.Len(t, got[core.CodecH264], 11)
 		// Read from the moov's tables it would be a packet per byte (6655 here).
 		require.Less(t, len(got[core.CodecPCMA]), 100)
+	})
+	t.Run("ffmpeg HLS fMP4 init and segments", func(t *testing.T) {
+		// The hls muxer pairs an empty edit with a media start for B-frames; tracks start
+		// where they did in the source.
+		dir := t.TempDir()
+		source, err := filepath.Abs("testdata/h264.mp4")
+		require.NoError(t, err)
+		cmd := exec.Command(ffmpeg, "-v", "error", "-y", "-i", source, "-c", "copy", "-f", "hls", "-hls_segment_type", "fmp4",
+			"-hls_flags", "single_file", "-hls_time", "1", "-hls_segment_filename", "all.m4s", "index.m3u8")
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		// A single file holds the init and every segment, as a stream would.
+		compareWithFFprobe(t, filepath.Join(dir, "all.m4s"), "testdata/h264.mp4", 0, false)
+	})
+	t.Run("stereo G.711 through stream.mp4 keeps its length", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "stereo.mov")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-ac", "2", "-f", "mov",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof", path).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p := openStream(t, data, true)
+		consumer := NewConsumer(nil)
+		defer consumer.Stop()
+		for _, media := range p.GetMedias() {
+			codec := media.Codecs[0]
+			track, err := p.GetTrack(media, codec)
+			require.NoError(t, err)
+			require.NoError(t, consumer.AddTrack(media, codec, track))
+		}
+		var output bytes.Buffer
+		var mu sync.Mutex
+		writer := writerFunc(func(b []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return output.Write(b) })
+		written := make(chan struct{})
+		go func() { defer close(written); _, _ = consumer.WriteTo(writer) }()
+		require.ErrorIs(t, p.Start(), io.EOF)
+		// Drain the senders before closing the writer.
+		for _, sender := range consumer.Senders {
+			sender.Close()
+			sender.Wait()
+		}
+		require.NoError(t, consumer.Stop())
+		<-written
+		remux := filepath.Join(t.TempDir(), "remux.mp4")
+		mu.Lock()
+		require.NoError(t, os.WriteFile(remux, output.Bytes(), 0600))
+		mu.Unlock()
+		duration := func(path string) float64 {
+			b, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=duration", "-of", "csv=p=0", path).Output()
+			require.NoError(t, err)
+			var d float64
+			_, err = fmt.Sscan(strings.TrimSpace(string(b)), &d)
+			require.NoError(t, err, string(b))
+			return d
+		}
+		require.InDelta(t, duration(path), duration(remux), 0.05, "the audio lasts as long as the source's")
 	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
@@ -306,3 +365,7 @@ func compareWithFFprobe(t *testing.T, path, starts string, slack float64, looseC
 		require.InDelta(t, wantGap[0]-wantGap[1], gotGap[0]-gotGap[1], 0.025, "offset between tracks")
 	}
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }

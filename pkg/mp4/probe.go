@@ -435,8 +435,10 @@ func normalizeNALs(data []byte, length, minSize int) ([]byte, error) {
 }
 
 // editLeadIn is how long a track's edit list holds it back before its first sample, in
-// its own timescale: the leading empty edits, which apply to fragments as to the movie's
-// own tables. Other edits (trims, rate changes) are ignored, as they always were here.
+// its own timescale: the leading empty edits, less where the edit after them starts in the
+// media (ffmpeg pairs an empty edit with a media start to cancel a B-frame delay). It
+// applies to fragments as to the movie's own tables. A start beyond the lead-in (a trim)
+// and other edits are ignored, as they always were here.
 func editLeadIn(data []byte, trak box, movieScale, scale uint32) uint64 {
 	edts, err := child(data, trak, "edts")
 	if err != nil || movieScale == 0 {
@@ -449,7 +451,7 @@ func editLeadIn(data []byte, trak box, movieScale, scale uint32) uint64 {
 	r := fields{data: elst.data}
 	version := r.u32() >> 24
 	count := r.u32()
-	var lead uint64
+	var lead, start uint64
 	for i := uint32(0); i < count && i < 16 && r.err == nil; i++ {
 		var duration uint64
 		var media int64
@@ -458,8 +460,14 @@ func editLeadIn(data []byte, trak box, movieScale, scale uint32) uint64 {
 		} else {
 			duration, media = uint64(r.u32()), int64(int32(r.u32()))
 		}
-		r.u32()
-		if r.err != nil || media != -1 {
+		rate := r.u32()
+		if r.err != nil {
+			break
+		}
+		if media != -1 {
+			if media > 0 && rate == 1<<16 {
+				start = uint64(media)
+			}
 			break
 		}
 		lead += duration
@@ -468,10 +476,10 @@ func editLeadIn(data []byte, trak box, movieScale, scale uint32) uint64 {
 		return 0
 	}
 	ticks, ok := rescaleTime(lead, movieScale, scale)
-	if !ok {
+	if !ok || ticks <= start {
 		return 0
 	}
-	return ticks
+	return ticks - start
 }
 
 // simpleOpus reports whether an Opus sample entry's dOps describes one or two channels with
