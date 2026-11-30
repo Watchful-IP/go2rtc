@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -158,16 +159,22 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 		if len(entry.data) < 28 {
 			return 0, nil, errInvalidMP4
 		}
-		channels, rate := binary.BigEndian.Uint16(entry.data[16:]), binary.BigEndian.Uint16(entry.data[24:])
+		channels, rate := soundLayout(entry.data)
 		if channels == 0 || channels > 8 || rate == 0 {
 			// A layout it cannot pass through drops the track, never the file.
 			return id, t, nil
 		}
 		switch entry.name {
-		case "alaw":
-			t.codec = &core.Codec{Name: core.CodecPCMA, ClockRate: uint32(rate), Channels: uint8(channels)}
-		case "ulaw":
-			t.codec = &core.Codec{Name: core.CodecPCMU, ClockRate: uint32(rate), Channels: uint8(channels)}
+		case "alaw", "ulaw":
+			// Mono or stereo at a rate the MP4 consumer's FLAC can frame, stereo at twice it.
+			if channels > 2 || !flacRate(rate) || !flacRate(rate*channels) {
+				return id, t, nil
+			}
+			name := core.CodecPCMA
+			if entry.name == "ulaw" {
+				name = core.CodecPCMU
+			}
+			t.codec = &core.Codec{Name: name, ClockRate: rate, Channels: uint8(channels)}
 		default:
 			// Only mono and stereo Opus (channel mapping family 0) pass through as they
 			// are; another layout drops the track. Opus always runs at 48 kHz and is
@@ -511,4 +518,28 @@ func unsupportedVideo(tracks map[uint32]*track) string {
 		}
 	}
 	return unsupported
+}
+
+// soundLayout reads a sound sample entry's channels and rate, from the QuickTime version 2
+// fields when it has them (more than two channels, or rates over 65535 Hz).
+func soundLayout(data []byte) (channels, rate uint32) {
+	if binary.BigEndian.Uint16(data[8:]) == 2 {
+		if len(data) < 44 {
+			return 0, 0
+		}
+		r := math.Float64frombits(binary.BigEndian.Uint64(data[32:]))
+		if r < 1 || r > 1<<20 || r != math.Trunc(r) {
+			return 0, 0
+		}
+		return binary.BigEndian.Uint32(data[40:]), uint32(r)
+	}
+	return uint32(binary.BigEndian.Uint16(data[16:])), uint32(binary.BigEndian.Uint16(data[24:]))
+}
+
+func flacRate(rate uint32) bool {
+	switch rate {
+	case 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000:
+		return true
+	}
+	return false
 }

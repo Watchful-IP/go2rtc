@@ -348,8 +348,9 @@ func (d *Demuxer) samples(id uint32, t *track, raw []byte, ts uint64, dur uint32
 
 // sample times one sample of track t from its raw payload and source times.
 func (d *Demuxer) sample(id uint32, t *track, raw []byte, ts uint64, dur uint32, cts int64) (Sample, error) {
-	// The downstream muxer stores CTS in a uint16 RTP extension field.
-	if cts < 0 || uint64(cts)*uint64(t.codec.ClockRate)/uint64(t.scale) > math.MaxUint16 {
+	// The sample timing, and the muxer writing it, carry a 32-bit composition offset.
+	composition, ok := rescaleTime(uint64(max(cts, 0)), t.scale, t.codec.ClockRate)
+	if cts < 0 || !ok || composition > math.MaxUint32 {
 		return Sample{}, errors.New("mp4: composition offset requires ffmpeg")
 	}
 	minNAL := 1
@@ -360,7 +361,7 @@ func (d *Demuxer) sample(id uint32, t *track, raw []byte, ts uint64, dur uint32,
 	if err != nil {
 		return Sample{}, err
 	}
-	offset := uint32(uint64(cts) * uint64(t.codec.ClockRate) / uint64(t.scale))
+	offset := uint32(composition)
 	if ts > math.MaxUint64-uint64(cts) {
 		return Sample{}, errors.New("mp4: presentation time overflow")
 	}

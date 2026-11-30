@@ -155,7 +155,8 @@ func rangeSniff(res *http.Response) (fragmented, ok bool) {
 	defer cancel()
 	req := res.Request.Clone(ctx)
 	req.Header = res.Request.Header.Clone()
-	req.Header.Set("Range", "bytes=0-1048575")
+	// The file reader's own block size, which any server it reads must allow.
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", rangeBlock-1))
 	req.Header.Set("Accept-Encoding", "identity")
 	head, err := tcp.Do(req)
 	if err != nil {
@@ -167,7 +168,7 @@ func rangeSniff(res *http.Response) (fragmented, ok bool) {
 	}
 	// Decided as soon as a deciding box arrives; a short answer that ends before one
 	// decides nothing.
-	return sniffBoxes(bufio.NewReaderSize(io.LimitReader(head.Body, 1<<20), 1<<20))
+	return sniffBoxes(bufio.NewReaderSize(io.LimitReader(head.Body, rangeBlock), rangeBlock))
 }
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented

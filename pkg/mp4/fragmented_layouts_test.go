@@ -250,6 +250,30 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		}
 		require.InDelta(t, duration(path), duration(remux), 0.05, "the audio lasts as long as the source's")
 	})
+	t.Run("2 fps H.264 with B-frames", func(t *testing.T) {
+		// Composition offsets past 16 bits of the 90 kHz clock.
+		path := filepath.Join(t.TempDir(), "slow.mp4")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=2", "-t", "6",
+			"-c:v", "libx264", "-preset", "ultrafast", "-bf", "3", "-g", "6", "-movflags", frag, path).CombinedOutput()
+		if err != nil {
+			t.Skipf("this ffmpeg cannot write it: %s", out)
+		}
+		compareWithFFprobe(t, path, path, 0, false)
+	})
+	t.Run("QuickTime version 2 G.711", func(t *testing.T) {
+		probe := func(args ...string) []*core.Media {
+			path := filepath.Join(t.TempDir(), "v2.mov")
+			out, err := exec.Command(ffmpeg, append(append([]string{"-v", "error", "-y", "-i", "testdata/h264.mp4", "-c:v", "copy", "-c:a", "pcm_alaw"}, args...), "-f", "mov", "-movflags", frag, path)...).CombinedOutput()
+			require.NoError(t, err, string(out))
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			return openStream(t, data, true).Medias
+		}
+		medias := probe("-ar", "96000", "-ac", "1")
+		require.Len(t, medias, 2)
+		require.Equal(t, &core.Codec{Name: core.CodecPCMA, ClockRate: 96000, Channels: 1}, medias[1].Codecs[0], "the version 2 rate, not its placeholder")
+		require.Len(t, probe("-ar", "8000", "-ac", "3"), 1, "three channels drop the track, not the video")
+	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
 			path := filepath.Join(t.TempDir(), codec+".mp4")

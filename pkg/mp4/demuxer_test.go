@@ -238,8 +238,13 @@ func TestCompositionOffsetLimit(t *testing.T) {
 		binary.BigEndian.PutUint64(moof[32:], uint64(len(moof)+8))
 		return append(moof, atom("mdat", []byte{1, 2})...)
 	}
+	// Low frame rates with B-frames reach past 16 bits; the timing carries 32.
 	_, err := testDemuxer().Demux(fragment(100000))
-	require.ErrorContains(t, err, "composition offset", "beyond the muxer's 16-bit field")
+	require.NoError(t, err)
+	coarse := testDemuxer()
+	coarse.tracks[1].scale = 1 // one tick a second, rescaled to 48 kHz
+	_, err = coarse.Demux(fragment(1 << 20))
+	require.ErrorContains(t, err, "composition offset", "beyond the timing's 32-bit field")
 
 	// Negative offsets in a track's first fragment delay its presentation instead.
 	d := testDemuxer()
