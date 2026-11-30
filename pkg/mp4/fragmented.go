@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/tcp"
 )
 
 const (
@@ -44,8 +45,10 @@ type FragmentedProducer struct {
 	dem  *Demuxer
 	// ids maps each media's codec to its track; a later compatible moov replaces dem, whose
 	// codecs are not the ones the receivers hold.
-	ids   map[*core.Codec]uint32
-	first Batch
+	ids map[*core.Codec]uint32
+	// clocks are the tracks' codec clocks, taken before the reading goroutine owns dem.
+	clocks map[uint32]uint32
+	first  Batch
 	// tracks counts the medias; batches carries what the reading goroutine reads, one
 	// fragment ahead of the timeline; pending is what reading on past the first batch
 	// found: a new period, or the end.
@@ -103,8 +106,6 @@ func sniff(r *bufio.Reader, res *http.Response) bool {
 	if res.ContentLength <= 0 || res.ContentLength > 64<<30 || !strings.EqualFold(res.Header.Get("Accept-Ranges"), "bytes") {
 		return sniffFragmented(r)
 	}
-	// Only OpenFileResponse's range reader follows a timeout, and it never reads r: the
-	// abandoned peek ends when it closes the body.
 	done := make(chan bool, 1)
 	go func() { done <- sniffFragmented(r) }()
 	timer := time.NewTimer(sniffWait)
@@ -113,8 +114,38 @@ func sniff(r *bufio.Reader, res *http.Response) bool {
 	case fragmented := <-done:
 		return fragmented
 	case <-timer.C:
+	}
+	// The full GET is slow: look at the file's start by range instead. Only a progressive
+	// file then goes to OpenFileResponse's range reader, which never reads r: the abandoned
+	// peek ends when it closes the body. A fragmented stream still needs its body.
+	if !rangeSniff(res) {
 		return false
 	}
+	return <-done
+}
+
+// rangeSniff reports whether the first megabyte of a file, fetched by range, starts a
+// fragmented MP4.
+func rangeSniff(res *http.Response) bool {
+	ctx, cancel := context.WithTimeout(res.Request.Context(), 15*time.Second)
+	defer cancel()
+	req := res.Request.Clone(ctx)
+	req.Header = res.Request.Header.Clone()
+	req.Header.Set("Range", "bytes=0-1048575")
+	req.Header.Set("Accept-Encoding", "identity")
+	head, err := tcp.Do(req)
+	if err != nil {
+		return false
+	}
+	defer head.Body.Close()
+	if head.StatusCode != http.StatusPartialContent {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(head.Body, 1<<20))
+	if err != nil {
+		return false
+	}
+	return sniffFragmented(bufio.NewReaderSize(bytes.NewReader(data), 1<<20))
 }
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented
@@ -189,6 +220,7 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 			if err != nil {
 				return nil, err
 			}
+			p.clocks = p.dem.clocks()
 			p.ids = make(map[*core.Codec]uint32, len(medias))
 			for _, media := range medias {
 				p.ids[media.Codecs[0]] = p.dem.GetTrackID(media.Codecs[0])
@@ -495,7 +527,7 @@ func (p *FragmentedProducer) Start() error {
 	for _, r := range p.Receivers {
 		receivers[p.ids[r.Codec]] = r
 	}
-	timeline := NewTimeline(p.dem, p.ID)
+	timeline := newTimeline(p.clocks, p.ID)
 	timeline.Pace = !p.playback
 	timeline.Wait = p.wait
 	timeline.Write = func(trackID uint32, packet *core.Packet) {

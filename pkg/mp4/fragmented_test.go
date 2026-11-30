@@ -656,3 +656,45 @@ func TestRangeFileIsNotHeldBackByItsFullGET(t *testing.T) {
 	require.IsType(t, &FileProducer{}, p)
 	require.Less(t, time.Since(started), 3*time.Second)
 }
+
+func TestSlowFullGETOfAFragmentedRangeFileStillStreams(t *testing.T) {
+	data := fixture(t, "h264")
+	defer func(wait time.Duration) { sniffWait = wait }(sniffWait)
+	sniffWait = 100 * time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			time.Sleep(500 * time.Millisecond) // the full GET is slow to start
+			_, _ = w.Write(data)
+			return
+		}
+		http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	p, err := OpenResponse(res, true)
+	require.NoError(t, err)
+	defer p.Stop()
+	require.IsType(t, &FragmentedProducer{}, p)
+	got := record(t, p)
+	require.ErrorIs(t, p.Start(), io.EOF)
+	require.Equal(t, demuxed(t, data), counts(got))
+}
+
+func TestOneFragmentPeriodsBackToBack(t *testing.T) {
+	// Each period one fragment, so the reader meets the next moov while Start begins
+	// (run with -race).
+	init, fragments := fragmentedParts(t, "h265")
+	var data [][]byte
+	for i := 0; i < 4; i++ {
+		data = append(data, init, fragments[0])
+	}
+	p := openStream(t, bytes.Join(data, nil), true)
+	got := record(t, p)
+	require.ErrorIs(t, p.Start(), io.EOF)
+	requireIncreasing(t, got)
+}

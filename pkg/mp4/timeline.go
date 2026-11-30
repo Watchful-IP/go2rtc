@@ -62,12 +62,21 @@ type trackOrigin struct{ input, output uint64 }
 
 // NewTimeline times samples from dem's tracks with packets on clockID.
 func NewTimeline(dem *Demuxer, clockID uint32) *Timeline {
-	clocks := make(map[uint32]uint32, len(dem.tracks))
-	for id, t := range dem.tracks {
+	return newTimeline(dem.clocks(), clockID)
+}
+
+// clocks maps each playable track to its codec clock.
+func (d *Demuxer) clocks() map[uint32]uint32 {
+	clocks := make(map[uint32]uint32, len(d.tracks))
+	for id, t := range d.tracks {
 		if t.codec != nil {
 			clocks[id] = t.codec.ClockRate
 		}
 	}
+	return clocks
+}
+
+func newTimeline(clocks map[uint32]uint32, clockID uint32) *Timeline {
 	return &Timeline{clockID: clockID, clocks: clocks, reset: true, lastDecode: map[uint32]uint64{}, origins: map[uint32]trackOrigin{}, lags: map[uint32]time.Duration{}}
 }
 
@@ -120,15 +129,19 @@ func (t *Timeline) Push(b Batch) error {
 		}
 		t.reset = false
 	}
+	// A track that turns up after the period started, at a time before it (a stream
+	// sending each track in its own fragment), starts with the period rather than overlap
+	// the last one or fail. Lags are settled first, and the batch played in the order
+	// they leave.
+	at := func(s Sample) time.Duration { return t.periodOffset + times[s.Packet] - t.epoch + t.lags[s.TrackID] }
 	for _, s := range samples {
-		elapsed := t.periodOffset + times[s.Packet] - t.epoch + t.lags[s.TrackID]
-		if _, anchored := t.origins[s.TrackID]; !anchored && elapsed < t.periodOffset {
-			// A track that turns up after the period started, at a time before it (a
-			// stream sending each track in its own fragment), starts with the period
-			// rather than overlap the last one or fail.
-			t.lags[s.TrackID] = t.periodOffset - elapsed
-			elapsed = t.periodOffset
+		if _, anchored := t.origins[s.TrackID]; !anchored && at(s) < t.periodOffset {
+			t.lags[s.TrackID] += t.periodOffset - at(s)
 		}
+	}
+	sort.SliceStable(samples, func(i, j int) bool { return at(samples[i]) < at(samples[j]) })
+	for _, s := range samples {
+		elapsed := at(s)
 		if hole := elapsed - t.timelineEnd; t.Playback && hole > PlaybackGap {
 			t.start = t.start.Add(-hole)
 		}
@@ -154,10 +167,22 @@ func (t *Timeline) Push(b Batch) error {
 			t.origins[s.TrackID] = origin
 		}
 		timing.DecodeTime = origin.output + timing.DecodeTime - origin.input
+		// The packet can last longer than its source sample (sub-tick rounding debt);
+		// the next period starts after whichever ends later.
+		t.timelineEnd = max(t.timelineEnd, clockEnd(timing.DecodeTime+uint64(timing.Duration), t.clocks[s.TrackID]))
 		timing.ClockID = t.clockID
 		core.SetSampleTiming(s.Packet, timing)
 		s.Packet.Timestamp = uint32(timing.DecodeTime) + timing.CompositionOffset
 		t.Write(s.TrackID, s.Packet)
 	}
 	return nil
+}
+
+// clockEnd converts a time on a codec clock to a duration, rounding up.
+func clockEnd(ticks uint64, clock uint32) time.Duration {
+	if clock == 0 {
+		return 0
+	}
+	c := uint64(clock)
+	return time.Duration(ticks/c)*time.Second + time.Duration((ticks%c*uint64(time.Second)+c-1)/c)
 }

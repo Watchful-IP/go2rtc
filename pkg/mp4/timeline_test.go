@@ -75,3 +75,42 @@ func TestTimelineStartsALateTrackWithItsPeriod(t *testing.T) {
 	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2, 0, 48000)}}), "an early track is held back, not a failure")
 	require.Equal(t, got[1], got[2], "it starts with the period")
 }
+
+func TestTimelineNextPeriodStartsAfterWhatWasPlayed(t *testing.T) {
+	// 170 samples of 100 ns, each played for one tick of a 48 kHz clock.
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	timeline.Playback = true
+	var decodes []uint64
+	timeline.Write = func(_ uint32, packet *core.Packet) {
+		timing, _ := core.GetSampleTiming(packet)
+		decodes = append(decodes, timing.DecodeTime)
+	}
+	var first []Sample
+	for i := uint64(0); i < 170; i++ {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: i, Duration: 1})
+		first = append(first, Sample{TrackID: 1, Packet: packet, DecodeTime: i, Duration: 1, TimeScale: 10_000_000})
+	}
+	require.NoError(t, timeline.Push(Batch{Samples: first}))
+	packet := &core.Packet{}
+	core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: 0, Duration: 1024})
+	require.NoError(t, timeline.Push(Batch{Discontinuity: true, Samples: []Sample{{TrackID: 1, Packet: packet, DecodeTime: 0, Duration: 1024, TimeScale: 48000}}}))
+	require.GreaterOrEqual(t, decodes[170], decodes[169]+1, "the next period starts after the last packet played")
+}
+
+func TestTimelineLagKeepsPresentationOrder(t *testing.T) {
+	sample := func(track uint32, ms uint64) Sample {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: ms * 48, Duration: 48})
+		return Sample{TrackID: track, Packet: packet, DecodeTime: ms * 48, Duration: 48, TimeScale: 48000}
+	}
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	var order []uint32
+	timeline.Write = func(track uint32, _ *core.Packet) { order = append(order, track) }
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(1, 500)}}))
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2, 0)}})) // held back 500 ms
+	order = nil
+	// Track 2 at 600 ms plays at 600 ms; track 1 at 700 ms plays at 200 ms, first.
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2, 600), sample(1, 700)}}))
+	require.Equal(t, []uint32{1, 2}, order)
+}
