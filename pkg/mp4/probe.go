@@ -160,7 +160,8 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 		}
 		channels, rate := binary.BigEndian.Uint16(entry.data[16:]), binary.BigEndian.Uint16(entry.data[24:])
 		if channels == 0 || channels > 8 || rate == 0 {
-			return 0, nil, fmt.Errorf("mp4: invalid %s sample entry", entry.name)
+			// A layout it cannot pass through drops the track, never the file.
+			return id, t, nil
 		}
 		switch entry.name {
 		case "alaw":

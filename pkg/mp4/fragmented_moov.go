@@ -1,6 +1,10 @@
 package mp4
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/AlexxIT/go2rtc/pkg/core"
+)
 
 // movieSamples returns the samples a fragmented movie keeps in its moov's own sample tables
 // (ffmpeg with frag_keyframe but without empty_moov puts its first fragment there), whose
@@ -28,6 +32,11 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		t := d.tracks[trak.Tkhd.TrackID]
 		stbl := trak.Mdia.Minf.Stbl
 		if t == nil || t.codec == nil || stbl.Stsz == nil || stbl.Stsz.GetNrSamples() == 0 {
+			continue
+		}
+		if t.codec.Name == core.CodecPCMA || t.codec.Name == core.CodecPCMU {
+			// QuickTime tables count a G.711 sample per byte: its first fragment is left
+			// out, and the audio starts with the fragments after the moov.
 			continue
 		}
 		samples, err := tableSamples(stbl, []fileExtent{extent}, true)

@@ -449,7 +449,11 @@ func TestProbeRefusesUnsupportedVideoAndReadsG711AndOpus(t *testing.T) {
 	medias, err = (&Demuxer{}).Probe(opus(2, 0))
 	require.NoError(t, err)
 	require.Equal(t, &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}, medias[1].Codecs[0])
-	for _, b := range [][]byte{opus(6, 1), bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)} {
+	// 16 channels (ambisonics) in the sample entry itself.
+	ambisonic := opus(2, 0)
+	at := bytes.Index(ambisonic, []byte("Opus")) + 4 + 16
+	binary.BigEndian.PutUint16(ambisonic[at:], 16)
+	for _, b := range [][]byte{opus(6, 1), ambisonic, bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)} {
 		medias, err = (&Demuxer{}).Probe(b)
 		require.NoError(t, err)
 		require.Len(t, medias, 1, "surround Opus, or Opus without dOps, drops the track rather than pass as stereo")

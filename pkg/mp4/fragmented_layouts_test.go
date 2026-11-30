@@ -158,6 +158,21 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		require.Len(t, p.Medias, 1)
 		require.Equal(t, core.CodecH264, p.Medias[0].Codecs[0].Name)
 	})
+	t.Run("G.711 with the first fragment in the moov", func(t *testing.T) {
+		// QuickTime tables hold a G.711 sample per byte: that first fragment's audio is
+		// left out, and the video plays whole.
+		path := filepath.Join(t.TempDir(), "alaw.mov")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-f", "mov", "-movflags", "frag_keyframe", path).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p := openStream(t, data, true)
+		got := record(t, p)
+		require.ErrorIs(t, p.Start(), io.EOF)
+		require.Len(t, got[core.CodecH264], 11)
+		// Read from the moov's tables it would be a packet per byte (6655 here).
+		require.Less(t, len(got[core.CodecPCMA]), 100)
+	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
 			path := filepath.Join(t.TempDir(), codec+".mp4")
