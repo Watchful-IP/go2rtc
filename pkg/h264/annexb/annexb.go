@@ -116,21 +116,25 @@ func DecodeAVCC(b []byte, safeClone bool) []byte {
 	if safeClone {
 		b = bytes.Clone(b)
 	}
+	// Raw H.265 reaches the muxers without NormalizeAVCC, so skip an empty
+	// unit rather than dropping the NAL units after it. n trails i once an
+	// empty unit has been skipped, and later units are moved down to it.
+	n := 0
 	for i := 0; i < len(b); {
 		size := AVCCNALUSize(b[i:])
-		if size == 4 {
-			// Raw H.265 reaches the muxers without NormalizeAVCC, so skip an
-			// empty unit rather than dropping the NAL units after it.
-			b = append(b[:i], b[i+4:]...)
-			continue
-		}
 		if size == 0 {
-			return b[:i]
+			break
 		}
-		copy(b[i:], StartCode)
+		if size > 4 {
+			if n != i {
+				copy(b[n+4:], b[i+4:i+size])
+			}
+			copy(b[n:], StartCode)
+			n += size
+		}
 		i += size
 	}
-	return b
+	return b[:n]
 }
 
 // DecodeAVCCWithAUD - AUD doesn't important for FFmpeg, but important for Safari
