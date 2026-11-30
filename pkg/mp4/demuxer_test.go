@@ -251,8 +251,15 @@ func TestCompositionOffsetLimit(t *testing.T) {
 	require.NoError(t, err)
 	timing, _ = core.GetSampleTiming(samples[0].Packet)
 	require.Equal(t, uint32(1), timing.CompositionOffset)
-	_, err = d.Demux(fragment(0xfffffffe))
-	require.ErrorContains(t, err, "composition offset", "more negative than the first fragment")
+	// A larger negative offset later presents the rest of the track that much later.
+	samples, err = d.Demux(fragment(0xfffffffe))
+	require.NoError(t, err)
+	timing, _ = core.GetSampleTiming(samples[0].Packet)
+	require.Zero(t, timing.CompositionOffset)
+	samples, err = d.Demux(fragment(0))
+	require.NoError(t, err)
+	timing, _ = core.GetSampleTiming(samples[0].Packet)
+	require.Equal(t, uint32(2), timing.CompositionOffset)
 }
 
 func TestMdatBoundaryIsEnforced(t *testing.T) {

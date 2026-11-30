@@ -36,6 +36,8 @@ type Timeline struct {
 	reset                            bool
 	lastDecode                       map[uint32]uint64
 	origins                          map[uint32]trackOrigin
+	// lags holds back, for the period, a track that started before it.
+	lags map[uint32]time.Duration
 }
 
 // PlaybackGap: a recording resuming this long after its timeline ended has a gap. The gap
@@ -66,7 +68,7 @@ func NewTimeline(dem *Demuxer, clockID uint32) *Timeline {
 			clocks[id] = t.codec.ClockRate
 		}
 	}
-	return &Timeline{clockID: clockID, clocks: clocks, reset: true, lastDecode: map[uint32]uint64{}, origins: map[uint32]trackOrigin{}}
+	return &Timeline{clockID: clockID, clocks: clocks, reset: true, lastDecode: map[uint32]uint64{}, origins: map[uint32]trackOrigin{}, lags: map[uint32]time.Duration{}}
 }
 
 func (t *Timeline) Push(b Batch) error {
@@ -78,6 +80,7 @@ func (t *Timeline) Push(b Batch) error {
 		t.reset = true
 		t.lastDecode = make(map[uint32]uint64)
 		t.origins = make(map[uint32]trackOrigin)
+		t.lags = make(map[uint32]time.Duration)
 	}
 	samples := b.Samples
 	if len(samples) == 0 {
@@ -118,7 +121,14 @@ func (t *Timeline) Push(b Batch) error {
 		t.reset = false
 	}
 	for _, s := range samples {
-		elapsed := t.periodOffset + times[s.Packet] - t.epoch
+		elapsed := t.periodOffset + times[s.Packet] - t.epoch + t.lags[s.TrackID]
+		if _, anchored := t.origins[s.TrackID]; !anchored && elapsed < t.periodOffset {
+			// A track that turns up after the period started, at a time before it (a
+			// stream sending each track in its own fragment), starts with the period
+			// rather than overlap the last one or fail.
+			t.lags[s.TrackID] = t.periodOffset - elapsed
+			elapsed = t.periodOffset
+		}
 		if hole := elapsed - t.timelineEnd; t.Playback && hole > PlaybackGap {
 			t.start = t.start.Add(-hole)
 		}

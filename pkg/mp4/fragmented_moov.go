@@ -30,13 +30,22 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		if t == nil || t.codec == nil || stbl.Stsz == nil || stbl.Stsz.GetNrSamples() == 0 {
 			continue
 		}
-		samples, err := tableSamples(stbl, []fileExtent{extent})
+		samples, err := tableSamples(stbl, []fileExtent{extent}, true)
 		if err != nil {
 			return nil, err
 		}
+		// The track starts here: lift negative composition offsets as its first fragment
+		// would have.
+		var low int64
+		for _, s := range samples {
+			low = min(low, int64(int32(s.timing.CompositionOffset)))
+		}
+		t.ctsShift = -low
+		t.timeShift = startShift(samples[0].timing.DecodeTime+t.lead, uint64(t.ctsShift))
 		for _, s := range samples {
 			at := s.offset - int64(pos)
-			sample, err := d.sample(trak.Tkhd.TrackID, t, mdat[at:at+int64(s.size)], s.timing.DecodeTime+t.lead, s.timing.Duration, int64(s.timing.CompositionOffset))
+			ts := s.timing.DecodeTime + t.lead + t.timeShift
+			sample, err := d.sample(trak.Tkhd.TrackID, t, mdat[at:at+int64(s.size)], ts, s.timing.Duration, int64(int32(s.timing.CompositionOffset))+t.ctsShift)
 			if err != nil {
 				return nil, err
 			}

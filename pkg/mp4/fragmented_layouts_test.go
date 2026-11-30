@@ -39,26 +39,30 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		// Slack on decode times: ffmpeg's frag_every_frame repeats a DTS, which comes out
 		// moved apart by a tick of the source clock.
 		slack float64
+		// Composition offsets aren't compared: a negative one first seen after the opening
+		// fragment presents the rest of the track later than ffprobe, which looks ahead.
+		looseCTS bool
 	}{
-		{"absolute base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov"}, false, 0},
-		{"separate moof per track", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+separate_moof"}, false, 0},
-		{"implicit base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+omit_tfhd_offset"}, false, 0},
-		{"first fragment in moov", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe"}, false, 0},
-		{"fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof"}, false, 0.001},
-		{"fragments not on keyframes", "h264", []string{"-c", "copy", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "250000"}, false, 0},
-		{"cmaf", "h264", []string{"-c", "copy", "-movflags", "cmaf"}, true, 0},
-		{"global sidx", "h264", []string{"-c", "copy", "-movflags", frag + "+global_sidx"}, false, 0},
-		{"negative composition offsets", "h264", []string{"-c", "copy", "-movflags", frag + "+negative_cts_offsets"}, true, 0},
-		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}, false, 0},
-		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}, false, 0},
-		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}, false, 0},
-		{"audio only", "h264", []string{"-c", "copy", "-vn", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "500000"}, false, 0},
-		{"smooth streaming", "h265", []string{"-c", "copy", "-f", "ismv"}, false, 0},
-		{"smooth streaming with B-frames", "h264", []string{"-c", "copy", "-f", "ismv"}, false, 0},
-		{"smooth streaming with AAC priming", "h264", []string{"-c:v", "copy", "-c:a", "aac", "-f", "ismv"}, false, 0},
-		{"G.711 A-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-f", "mov", "-movflags", frag}, false, 0},
-		{"G.711 µ-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_mulaw", "-ar", "8000", "-f", "mov", "-movflags", frag}, false, 0},
-		{"Opus", "h265", []string{"-c:v", "copy", "-c:a", "libopus", "-movflags", frag}, false, 0},
+		{"absolute base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov"}, false, 0, false},
+		{"separate moof per track", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+separate_moof"}, false, 0, false},
+		{"implicit base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+omit_tfhd_offset"}, false, 0, false},
+		{"first fragment in moov", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe"}, false, 0, false},
+		{"fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof"}, false, 0.001, false},
+		{"fragments not on keyframes", "h264", []string{"-c", "copy", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "250000"}, false, 0, false},
+		{"cmaf", "h264", []string{"-c", "copy", "-movflags", "cmaf"}, true, 0, false},
+		{"global sidx", "h264", []string{"-c", "copy", "-movflags", frag + "+global_sidx"}, false, 0, false},
+		{"negative composition offsets", "h264", []string{"-c", "copy", "-movflags", frag + "+negative_cts_offsets"}, true, 0, false},
+		{"negative composition offsets, fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof+negative_cts_offsets"}, true, 0.001, true},
+		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}, false, 0, false},
+		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}, false, 0, false},
+		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}, false, 0, false},
+		{"audio only", "h264", []string{"-c", "copy", "-vn", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "500000"}, false, 0, false},
+		{"smooth streaming", "h265", []string{"-c", "copy", "-f", "ismv"}, false, 0, false},
+		{"smooth streaming with B-frames", "h264", []string{"-c", "copy", "-f", "ismv"}, false, 0, false},
+		{"smooth streaming with AAC priming", "h264", []string{"-c:v", "copy", "-c:a", "aac", "-f", "ismv"}, false, 0, false},
+		{"G.711 A-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-f", "mov", "-movflags", frag}, false, 0, false},
+		{"G.711 µ-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_mulaw", "-ar", "8000", "-f", "mov", "-movflags", frag}, false, 0, false},
+		{"Opus", "h265", []string{"-c:v", "copy", "-c:a", "libopus", "-movflags", frag}, false, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.mp4")
@@ -70,7 +74,7 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 			if tc.startsInOutput {
 				starts = path
 			}
-			compareWithFFprobe(t, path, starts, tc.slack)
+			compareWithFFprobe(t, path, starts, tc.slack, tc.looseCTS)
 		})
 	}
 	t.Run("two periods with the first fragment in each moov", func(t *testing.T) {
@@ -88,6 +92,37 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		once := played(data)
 		require.Equal(t, map[string]int{core.CodecH264: 2 * once[core.CodecH264], core.CodecAAC: 2 * once[core.CodecAAC]}, played(append(append([]byte{}, data...), data...)))
 	})
+	t.Run("negative composition offsets, first fragment in moov", func(t *testing.T) {
+		// ffprobe moves only the moov's samples earlier by the largest negative offset,
+		// leaving a hole before the first moof; the decode times ffmpeg wrote run on
+		// without one, a frame every 0.1 s.
+		path := filepath.Join(t.TempDir(), "out.mp4")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-c", "copy", "-movflags", "frag_keyframe+negative_cts_offsets", path).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p := openStream(t, data, true)
+		got := record(t, p)
+		require.ErrorIs(t, p.Start(), io.EOF)
+		video := got[core.CodecH264]
+		require.Len(t, video, 11)
+		for i := 1; i < len(video); i++ {
+			require.Equal(t, uint64(9000), video[i].DecodeTime-video[i-1].DecodeTime, "frame %d", i)
+		}
+	})
+	t.Run("two smooth streaming periods back to back", func(t *testing.T) {
+		// Each track in its own moof, the audio of each period ahead of its video.
+		path := filepath.Join(t.TempDir(), "period.mp4")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-c", "copy", "-f", "ismv", path).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p := openStream(t, append(append([]byte{}, data...), data...), true)
+		got := record(t, p)
+		require.ErrorIs(t, p.Start(), io.EOF)
+		requireIncreasing(t, got)
+		require.Len(t, got[core.CodecH264], 22)
+	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
 			path := filepath.Join(t.TempDir(), codec+".mp4")
@@ -103,7 +138,7 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 
 // compareWithFFprobe also checks the offset between the tracks' first presentation times
 // against the file starts.
-func compareWithFFprobe(t *testing.T, path, starts string, slack float64) {
+func compareWithFFprobe(t *testing.T, path, starts string, slack float64, looseCTS bool) {
 	t.Helper()
 	var oracle struct {
 		Packets []struct {
@@ -180,11 +215,13 @@ func compareWithFFprobe(t *testing.T, path, starts string, slack float64) {
 		for i := range want {
 			require.Equal(t, want[i].hash, have[i].hash, "%s packet %d payload", s.CodecName, i)
 			require.InDelta(t, float64(want[i].dts-want[0].dts)*timeBase, float64(have[i].decode-have[0].decode)/clock, tick, "%s packet %d decode time", s.CodecName, i)
-			require.InDelta(t, float64(want[i].pts-want[i].dts)*timeBase, float64(have[i].offset)/clock, tick, "%s packet %d composition offset", s.CodecName, i)
+			if !looseCTS {
+				require.InDelta(t, float64(want[i].pts-want[i].dts)*timeBase, float64(have[i].offset)/clock, tick, "%s packet %d composition offset", s.CodecName, i)
+			}
 		}
 		first[name] = float64(have[0].decode+uint64(have[0].offset)) / clock
 	}
-	if len(first) == 2 {
+	if len(first) == 2 && !looseCTS {
 		oracle := map[string]float64{}
 		out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time:stream=index,codec_name", "-of", "json", starts).Output()
 		require.NoError(t, err)

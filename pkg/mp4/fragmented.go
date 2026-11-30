@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,7 +46,11 @@ type FragmentedProducer struct {
 	// codecs are not the ones the receivers hold.
 	ids   map[*core.Codec]uint32
 	first Batch
-	// pending is what reading on past the first batch found: a new period, or the end.
+	// tracks counts the medias; batches carries what the reading goroutine reads, one
+	// fragment ahead of the timeline; pending is what reading on past the first batch
+	// found: a new period, or the end.
+	tracks   int
+	batches  chan fragmentResult
 	pending  *fragmentResult
 	playback bool
 	// pos counts the bytes read from the stream, and origin is where the file it is in
@@ -73,7 +78,7 @@ func OpenResponse(res *http.Response, playback bool) (core.Producer, error) {
 	}
 	body := newIdleReader(res.Body, streamIdle)
 	r := bufio.NewReaderSize(body, 1<<20)
-	if !sniffFragmented(r) {
+	if !sniff(r, res) {
 		res.Body = readCloser{r, body}
 		return OpenFileResponse(res)
 	}
@@ -88,6 +93,28 @@ func OpenResponse(res *http.Response, playback bool) (core.Producer, error) {
 type readCloser struct {
 	io.Reader
 	io.Closer
+}
+
+// sniffWait bounds how long a file that can be read by byte range waits on its full GET
+// before being read that way, as it was before fragmented streams were sniffed.
+var sniffWait = 5 * time.Second
+
+func sniff(r *bufio.Reader, res *http.Response) bool {
+	if res.ContentLength <= 0 || res.ContentLength > 64<<30 || !strings.EqualFold(res.Header.Get("Accept-Ranges"), "bytes") {
+		return sniffFragmented(r)
+	}
+	// Only OpenFileResponse's range reader follows a timeout, and it never reads r: the
+	// abandoned peek ends when it closes the body.
+	done := make(chan bool, 1)
+	go func() { done <- sniffFragmented(r) }()
+	timer := time.NewTimer(sniffWait)
+	defer timer.Stop()
+	select {
+	case fragmented := <-done:
+		return fragmented
+	case <-timer.C:
+		return false
+	}
 }
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented
@@ -171,7 +198,7 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 					return nil, err
 				}
 				if len(p.first.Samples) > 0 {
-					p.gather(len(medias))
+					p.startReading(len(medias))
 					return medias, nil
 				}
 			}
@@ -181,7 +208,7 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 				}
 				return nil, err
 			}
-			p.gather(len(medias))
+			p.startReading(len(medias))
 			return medias, nil
 		case "moof":
 			return nil, errors.New("mp4: fragment before initialization")
@@ -196,35 +223,66 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 	}
 }
 
-// gather reads on until the first batch has every track. A stream that puts each track in
-// its own moof (Smooth Streaming, separate_moof, Nx Witness) starts its timeline at the
-// earliest first sample of any track, which need not be in the first fragment: an AAC
-// track starts before video that is held back for B-frames.
-func (p *FragmentedProducer) gather(tracks int) {
-	start := earliest(p.first.Samples)
+// startReading starts the goroutine that reads ahead, then gathers the opening fragments.
+func (p *FragmentedProducer) startReading(tracks int) {
+	p.tracks = tracks
+	p.batches = make(chan fragmentResult)
+	p.reading.Add(1)
+	go func() {
+		defer p.reading.Done()
+		for {
+			batch, err := p.next()
+			select {
+			case <-p.ctx.Done():
+				return
+			case p.batches <- fragmentResult{batch, err}:
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	p.pending = p.gather(&p.first)
+}
+
+// gather merges the fragments after a period's first into it until it has every track. A
+// stream that puts each track in its own moof (Smooth Streaming, separate_moof, Nx Witness)
+// starts each period at the earliest first sample of any track, which need not be in its
+// first fragment: an AAC track starts before video that is held back for B-frames. A track
+// that sends nothing (audio declared but muted) holds a period back by at most a second of
+// media, two seconds of waiting, eight fragments or 16 MB; a read still under way then is
+// the next batch. It returns what ended the period early: a new period, or the end.
+func (p *FragmentedProducer) gather(b *Batch) *fragmentResult {
+	start := earliest(b.Samples)
 	ids := make(map[uint32]bool)
 	size := 0
-	for _, s := range p.first.Samples {
-		ids[s.TrackID] = true
-		size += len(s.Packet.Payload)
-	}
-	// A track that sends nothing (audio declared but muted) holds a stream back by at most
-	// a second of media, eight fragments or 16 MB, whichever comes first.
-	for fragments := 0; len(ids) < tracks && fragments < 8 && size < 16<<20; fragments++ {
-		batch, err := p.next()
-		if err != nil || batch.Discontinuity {
-			p.pending = &fragmentResult{batch, err}
-			return
-		}
-		p.first.Samples = append(p.first.Samples, batch.Samples...)
-		for _, s := range batch.Samples {
+	add := func(samples []Sample) {
+		for _, s := range samples {
 			ids[s.TrackID] = true
 			size += len(s.Packet.Payload)
 		}
-		if earliest(batch.Samples)-start >= time.Second {
-			return
+	}
+	add(b.Samples)
+	wait := time.NewTimer(2 * time.Second)
+	defer wait.Stop()
+	for fragments := 0; len(ids) < p.tracks && fragments < 8 && size < 16<<20; fragments++ {
+		select {
+		case <-wait.C:
+			return nil
+		case <-p.ctx.Done():
+			return nil
+		case result := <-p.batches:
+			if result.err != nil || result.batch.Discontinuity {
+				return &result
+			}
+			b.Samples = append(b.Samples, result.batch.Samples...)
+			add(result.batch.Samples)
+			if earliest(result.batch.Samples)-start >= time.Second {
+				return nil
+			}
 		}
 	}
+	return nil
 }
 
 func earliest(samples []Sample) time.Duration {
@@ -446,23 +504,6 @@ func (p *FragmentedProducer) Start() error {
 			r.WriteRTP(packet)
 		}
 	}
-	// One fragment is prefetched while the current one is written, and no more.
-	next := make(chan fragmentResult)
-	p.reading.Add(1)
-	go func() {
-		defer p.reading.Done()
-		for {
-			batch, err := p.next()
-			select {
-			case <-p.ctx.Done():
-				return
-			case next <- fragmentResult{batch, err}:
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
 	defer func() { p.close(); p.reading.Wait() }()
 	batch, pending := p.first, p.pending
 	p.first, p.pending = Batch{}, nil
@@ -470,21 +511,22 @@ func (p *FragmentedProducer) Start() error {
 		if err := timeline.Push(batch); err != nil {
 			return err
 		}
+		var result fragmentResult
 		if pending != nil {
-			if pending.err != nil {
-				return pending.err
+			result, pending = *pending, nil
+		} else {
+			select {
+			case <-p.ctx.Done():
+				return p.ctx.Err()
+			case result = <-p.batches:
 			}
-			batch, pending = pending.batch, nil
-			continue
 		}
-		select {
-		case <-p.ctx.Done():
-			return p.ctx.Err()
-		case result := <-next:
-			if result.err != nil {
-				return result.err
-			}
-			batch = result.batch
+		if result.err != nil {
+			return result.err
+		}
+		batch = result.batch
+		if batch.Discontinuity {
+			pending = p.gather(&batch)
 		}
 	}
 }

@@ -38,7 +38,7 @@ func fileTracks(data []byte, dem *Demuxer, extents []fileExtent) (tracks []*file
 		if trak.Mdia == nil || trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil {
 			return nil, errInvalidMP4
 		}
-		samples, err := tableSamples(trak.Mdia.Minf.Stbl, extents)
+		samples, err := tableSamples(trak.Mdia.Minf.Stbl, extents, false)
 		if err != nil {
 			return nil, err
 		}
@@ -74,7 +74,8 @@ func fileTracks(data []byte, dem *Demuxer, extents []fileExtent) (tracks []*file
 
 // mp4ff's segmenter is the reference for stsc/stco/stsz sample extraction.
 // Validate cross-table counts first, then walk each run once (not once per sample).
-func tableSamples(st *ff.StblBox, extents []fileExtent) ([]fileSample, error) {
+// signed keeps negative composition offsets, as int32 bits, for a caller that lifts them.
+func tableSamples(st *ff.StblBox, extents []fileExtent, signed bool) ([]fileSample, error) {
 	if st.Stsz == nil || st.Stts == nil || st.Stsc == nil {
 		return nil, errors.New("mp4: missing progressive sample tables")
 	}
@@ -115,7 +116,7 @@ func tableSamples(st *ff.StblBox, extents []fileExtent) ([]fileSample, error) {
 			return nil, errors.New("mp4: ctts sample count mismatch")
 		}
 		for i, offset := range c.SampleOffset {
-			if offset < 0 {
+			if offset < 0 && !signed {
 				return nil, errors.New("mp4: negative composition offsets unsupported")
 			}
 			a, b := c.EndSampleNr[i], c.EndSampleNr[i+1]

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -358,14 +359,19 @@ func FuzzFragmentedStream(f *testing.F) {
 func TestSampleShorterThanAClockTick(t *testing.T) {
 	// Nx Witness live: an MP3 frame lasting 100 ns on a 16 kHz track.
 	d := &Demuxer{tracks: map[uint32]*track{1: {codec: &core.Codec{Name: core.CodecMP3, ClockRate: 16000, Channels: 1}, scale: 10_000_000, description: 1}}}
-	// Four consecutive 100 ns frames carry their rounding debt rather than step back.
-	trun := atom("trun", words(0x301, 6, 0, 360000, 1, 1, 1, 1, 1, 1, 1, 1, 1, 360000, 1))
+	// 170 consecutive 100 ns frames carry their rounding debt rather than step back.
+	entries := []uint32{0x301, 172, 0, 360000, 1}
+	for i := 0; i < 170; i++ {
+		entries = append(entries, 1, 1)
+	}
+	entries = append(entries, 360000, 1)
+	trun := atom("trun", words(entries...))
 	moof := atom("moof", atom("traf", atom("tfhd", words(0, 1)), atom("tfdt", words(0, 49249390)), trun))
 	at := bytes.Index(moof, []byte("trun")) + 12
 	binary.BigEndian.PutUint32(moof[at:], uint32(len(moof)+8))
-	samples, err := d.Demux(append(moof, atom("mdat", []byte{1, 2, 3, 4, 5, 6})...))
+	samples, err := d.Demux(append(moof, atom("mdat", make([]byte, 172))...))
 	require.NoError(t, err)
-	require.Len(t, samples, 6)
+	require.Len(t, samples, 172)
 	var end uint64
 	for i, s := range samples {
 		timing, _ := core.GetSampleTiming(s.Packet)
@@ -386,7 +392,7 @@ func TestAbsoluteBaseDataOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte{7, 8}, samples[0].Packet.Payload)
 	_, err = testDemuxer().Demux(data)
-	require.ErrorContains(t, err, "base offset outside segment")
+	require.ErrorContains(t, err, "sample outside mdat", "read as an offset into this segment alone")
 }
 
 func TestNegativeFragmentTimeStartsAtZero(t *testing.T) {
@@ -589,4 +595,64 @@ func TestNegativeCompositionOffsetsAcrossRuns(t *testing.T) {
 	require.Zero(t, timing(samples[0]).DecodeTime, "clamped to zero, not to the lift")
 	require.Equal(t, uint32(100), timing(samples[0]).CompositionOffset, "a run without offsets is lifted too")
 	require.Zero(t, timing(samples[1]).CompositionOffset)
+}
+
+func TestAbsoluteBaseBeforeTheRange(t *testing.T) {
+	// A byte-range segment 5000 bytes into its file whose tfhd base is the file's start and
+	// whose trun displacement reaches the samples.
+	tfhd := atom("tfhd", words(1, 1, 0, 0))
+	moof := atom("moof", atom("traf", tfhd, atom("tfdt", words(0, 0)), atom("trun", words(1, 1, 0))))
+	binary.BigEndian.PutUint32(moof[len(moof)-4:], uint32(5000+len(moof)+8))
+	samples, err := testDemuxer().DemuxAt(append(moof, atom("mdat", []byte{7, 8})...), 5000)
+	require.NoError(t, err)
+	require.Equal(t, []byte{7, 8}, samples[0].Packet.Payload)
+}
+
+func TestOpeningWaitsBoundedTimeForAMissingTrack(t *testing.T) {
+	// Audio declared, one video fragment sent, then nothing for a while.
+	init, fragments := fragmentedParts(t, "piff")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(append(init, fragments[0]...))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	started := time.Now()
+	p, err := OpenResponse(res, false)
+	require.NoError(t, err)
+	defer p.Stop()
+	require.Less(t, time.Since(started), 5*time.Second)
+}
+
+func TestRangeFileIsNotHeldBackByItsFullGET(t *testing.T) {
+	data := fixture(t, "progressive")
+	defer func(wait time.Duration) { sniffWait = wait }(sniffWait)
+	sniffWait = 200 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			select { // a full GET that stalls
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	started := time.Now()
+	p, err := OpenResponse(res, false)
+	require.NoError(t, err)
+	defer p.Stop()
+	require.IsType(t, &FileProducer{}, p)
+	require.Less(t, time.Since(started), 3*time.Second)
 }

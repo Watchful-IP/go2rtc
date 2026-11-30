@@ -32,6 +32,8 @@ type track struct {
 	lead uint64
 	// Where the track's last sample ended on the codec clock.
 	nextDecode uint64
+	// lastSource is the source time of the track's last sample.
+	lastSource uint64
 }
 
 type Demuxer struct {
@@ -161,14 +163,12 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 		base = moof
 	}
 	if flags&1 != 0 {
-		switch v := r.u64(); {
-		case offset > 0 && v >= offset && v-offset <= uint64(len(data)):
-			base = int64(v - offset)
-		case v <= uint64(len(data)):
-			base = int64(v)
-		default:
+		// An absolute file offset; a sample it leads to is checked against the mdats.
+		v := r.u64()
+		if v > math.MaxInt64 || offset > math.MaxInt64 {
 			return nil, 0, errors.New("mp4: base offset outside segment")
 		}
+		base = int64(v) - int64(offset)
 	}
 	desc, duration, size := t.description, t.duration, t.size
 	if flags&2 != 0 {
@@ -215,12 +215,11 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 		// negative, as ffmpeg's ismv muxer writes AAC priming) starts at zero instead and
 		// plays up to that much late.
 		t.ctsShift = -minCompositionOffset(bs)
-		lift := uint64(t.ctsShift)
-		if ts >= 1<<63 || ts < lift {
-			t.timeShift = -ts
-		} else {
-			t.timeShift = -lift
-		}
+		t.timeShift = startShift(ts, uint64(t.ctsShift))
+	} else if lift := -minCompositionOffset(bs); lift > t.ctsShift {
+		// A larger negative offset later on (one frame per fragment) presents the rest of
+		// the track that much later rather than fail it.
+		t.ctsShift = lift
 	}
 	ts += t.timeShift
 	if ts >= 1<<63 {
@@ -335,10 +334,12 @@ func (d *Demuxer) sample(id uint32, t *track, raw []byte, ts uint64, dur uint32,
 	}
 	// A sample shorter than one tick of the codec clock (Nx Witness writes MP3 frames
 	// 100 ns long on a 16 kHz track) still lasts one tick, and the samples after it start
-	// after it: up to 10 ms of rounding debt is carried until real time catches up.
-	if decode < t.nextDecode && t.nextDecode-decode <= uint64(t.codec.ClockRate)/100+1 {
+	// after it: the rounding debt is carried until real time catches up, for as long as
+	// the source's own time moves forward.
+	if decode < t.nextDecode && ts >= t.lastSource {
 		decode = t.nextDecode
 	}
+	t.lastSource = ts
 	endTime = max(endTime, decode+1)
 	if endTime-decode > math.MaxUint32 {
 		return Sample{}, errors.New("mp4: unrepresentable sample duration")
@@ -439,4 +440,14 @@ func firstCompositionOffset(bs []box) int64 {
 		return int64(v)
 	}
 	return 0
+}
+
+// startShift moves a track's first fragment time ts so that lifting its composition
+// offsets by lift leaves presentation times where they were, or, when that would start
+// the track before zero, to zero (a negative ts included).
+func startShift(ts, lift uint64) uint64 {
+	if ts >= 1<<63 || ts < lift {
+		return -ts
+	}
+	return -lift
 }

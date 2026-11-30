@@ -54,3 +54,24 @@ func TestTimelineTakesAnOverlapButNotAJumpBack(t *testing.T) {
 	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(3000)}}))
 	require.ErrorContains(t, timeline.Push(Batch{Samples: []Sample{sample(1000)}}), "moved backwards")
 }
+
+func TestTimelineStartsALateTrackWithItsPeriod(t *testing.T) {
+	// Video at 0.5 s arrives first; audio of the same period, at 0 s, only after it.
+	sample := func(track uint32, at, scale uint64) Sample {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: at * 48000 / scale, Duration: 1024})
+		return Sample{TrackID: track, Packet: packet, DecodeTime: at, Duration: 1024, TimeScale: uint32(scale)}
+	}
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	timeline.Playback = true
+	got := map[uint32]uint64{}
+	timeline.Write = func(track uint32, packet *core.Packet) {
+		if _, ok := got[track]; !ok {
+			timing, _ := core.GetSampleTiming(packet)
+			got[track] = timing.DecodeTime
+		}
+	}
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(1, 24000, 48000)}}))
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2, 0, 48000)}}), "an early track is held back, not a failure")
+	require.Equal(t, got[1], got[2], "it starts with the period")
+}
