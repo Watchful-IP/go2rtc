@@ -164,6 +164,15 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 		}
 	case "encv", "enca":
 		return 0, nil, errors.New("mp4: encrypted tracks require ffmpeg")
+	case ".mp3":
+		// QuickTime's MP3 entry (ffmpeg's -f mov); MP4 files carry MP3 in mp4a.
+		if len(entry.data) < 28 {
+			return 0, nil, errInvalidMP4
+		}
+		if channels, rate := soundLayout(entry.data); channels > 0 && channels <= 2 && rate > 0 {
+			t.codec = &core.Codec{Name: core.CodecMP3, ClockRate: rate, Channels: uint8(channels)}
+		}
+		return id, t, nil
 	case "alaw", "ulaw", "Opus":
 		// G.711 (QuickTime sample entries) and Opus need nothing from their child boxes.
 		if len(entry.data) < 28 {

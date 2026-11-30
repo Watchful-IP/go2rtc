@@ -1121,6 +1121,8 @@ func TestARecordingPlayedDirectlyEndsItsTracks(t *testing.T) {
 	default:
 		t.Fatal("the track did not end with the recording")
 	}
+	_, err = p.GetTrack(p.Medias[1], p.Medias[1].Codecs[0])
+	require.Error(t, err, "a track asked for after the end would never end")
 }
 
 func TestRangeProbeStaysWithinASmallFile(t *testing.T) {

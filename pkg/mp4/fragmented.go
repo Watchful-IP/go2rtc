@@ -52,6 +52,7 @@ type FragmentedProducer struct {
 	// also holds while it adds one.
 	tracksMu  sync.Mutex
 	stopped   bool
+	ended     bool
 	receivers map[uint32]*core.Receiver
 	// clocks are the tracks' codec clocks, taken before the reading goroutine owns dem.
 	clocks map[uint32]uint32
@@ -583,6 +584,10 @@ func (p *FragmentedProducer) GetTrack(media *core.Media, codec *core.Codec) (*co
 	if p.stopped {
 		return nil, errors.New("mp4: stream stopped")
 	}
+	if p.ended {
+		// A finished recording has nothing more to give a new track.
+		return nil, errors.New("mp4: recording ended")
+	}
 	for _, r := range p.Receivers {
 		if r.Codec == codec {
 			return r, nil
@@ -743,6 +748,7 @@ func (p *FragmentedProducer) Stop() error {
 
 func (p *FragmentedProducer) endTracks(err error) {
 	p.tracksMu.Lock()
+	p.ended = true
 	receivers := append([]*core.Receiver(nil), p.Receivers...)
 	p.tracksMu.Unlock()
 	for _, r := range receivers {

@@ -57,6 +57,7 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		{"negative composition offsets, fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof+negative_cts_offsets"}, true, 0.001, true},
 		{"delay_moov (an empty edit and a media start)", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov"}, false, 0, false},
 		{"QuickTime MOV with AAC (esds inside wave)", "h264", []string{"-c", "copy", "-f", "mov", "-movflags", "frag_keyframe+empty_moov"}, false, 0, false},
+		{"QuickTime MOV with MP3 (.mp3 entry)", "h264", []string{"-c:v", "copy", "-c:a", "libmp3lame", "-f", "mov", "-movflags", frag}, false, 0, false},
 		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}, false, 0, false},
 		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}, false, 0, false},
 		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}, false, 0, false},
@@ -274,6 +275,17 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		require.Len(t, medias, 2)
 		require.Equal(t, &core.Codec{Name: core.CodecPCMA, ClockRate: 96000, Channels: 1}, medias[1].Codecs[0], "the version 2 rate, not its placeholder")
 		require.Len(t, probe("-ar", "8000", "-ac", "3"), 1, "three channels drop the track, not the video")
+	})
+	t.Run("audio-only QuickTime MP3", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "mp3.mov")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-vn", "-c:a", "libmp3lame", "-f", "mov", "-movflags", frag, path).CombinedOutput()
+		if err != nil {
+			t.Skipf("this ffmpeg cannot write it: %s", out)
+		}
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p := openStream(t, data, true)
+		require.Equal(t, core.CodecMP3, p.Medias[0].Codecs[0].Name)
 	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
