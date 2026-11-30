@@ -1167,3 +1167,19 @@ func TestRangeProbeStaysWithinASmallFile(t *testing.T) {
 		t.Fatal("a range probe past the file's end held the opening")
 	}
 }
+
+func TestStopAndALateTrackDoNotRace(t *testing.T) {
+	// A viewer asking for audio while the stream is torn down (run with -race).
+	p := openStream(t, fixture(t, "piff"), false)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			_, _ = p.GetTrack(p.Medias[1], p.Medias[1].Codecs[0])
+		}
+	}()
+	require.NoError(t, p.Stop())
+	<-done
+	_, err := p.GetTrack(p.Medias[0], p.Medias[0].Codecs[0])
+	require.Error(t, err, "a stopped stream takes no new track")
+}

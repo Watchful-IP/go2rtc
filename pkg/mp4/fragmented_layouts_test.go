@@ -56,6 +56,7 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		{"negative composition offsets", "h264", []string{"-c", "copy", "-movflags", frag + "+negative_cts_offsets"}, true, 0, false},
 		{"negative composition offsets, fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof+negative_cts_offsets"}, true, 0.001, true},
 		{"delay_moov (an empty edit and a media start)", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov"}, false, 0, false},
+		{"QuickTime MOV with AAC (esds inside wave)", "h264", []string{"-c", "copy", "-f", "mov", "-movflags", "frag_keyframe+empty_moov"}, false, 0, false},
 		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}, false, 0, false},
 		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}, false, 0, false},
 		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}, false, 0, false},

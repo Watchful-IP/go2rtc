@@ -38,6 +38,8 @@ type track struct {
 }
 
 type Demuxer struct {
+	// copied counts the bytes the current segment's samples were copied into.
+	copied  int
 	tracks  map[uint32]*track
 	clockID uint32
 }
@@ -70,6 +72,7 @@ func (d *Demuxer) DemuxAt(data []byte, offset uint64) (out []Sample, err error) 
 	for id, t := range d.tracks {
 		saved[id] = *t
 	}
+	d.copied = 0
 	defer func() {
 		if err != nil {
 			for id, t := range d.tracks {
@@ -363,6 +366,13 @@ func (d *Demuxer) sample(id uint32, t *track, raw []byte, ts uint64, dur uint32,
 	minNAL := 1
 	if t.codec.Name == core.CodecH265 {
 		minNAL = 2
+	}
+	if t.nalLength != 0 && t.nalLength != 4 {
+		// Rewriting NAL lengths copies the sample; samples may overlap, so the copies
+		// share one budget a segment.
+		if d.copied += len(raw); d.copied > 2*maxFragment {
+			return Sample{}, errors.New("mp4: segment exceeds size limit")
+		}
 	}
 	payload, err := normalizeNALs(raw, t.nalLength, minNAL)
 	if err != nil {

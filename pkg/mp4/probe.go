@@ -151,7 +151,17 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 	case "avc1", "avc3", "hvc1", "hev1":
 		skip = 78
 	case "mp4a":
+		// QuickTime sound entries (ffmpeg's -f mov) grow by version: 16 more bytes in
+		// version 1, 36 in version 2.
 		skip = 28
+		if len(entry.data) >= 10 {
+			switch binary.BigEndian.Uint16(entry.data[8:]) {
+			case 1:
+				skip = 44
+			case 2:
+				skip = 64
+			}
+		}
 	case "encv", "enca":
 		return 0, nil, errors.New("mp4: encrypted tracks require ffmpeg")
 	case "alaw", "ulaw", "Opus":
@@ -197,6 +207,16 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 	cs, err := boxes(data, entry.payload+skip, entry.end)
 	if err != nil {
 		return 0, nil, err
+	}
+	if entry.name == "mp4a" {
+		// QuickTime keeps the esds inside a wave box.
+		for _, c := range cs {
+			if c.name == "wave" {
+				if inner, err := children(data, c); err == nil {
+					cs = append(cs, inner...)
+				}
+			}
+		}
 	}
 	for _, c := range cs {
 		switch {
