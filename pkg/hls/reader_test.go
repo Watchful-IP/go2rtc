@@ -18,7 +18,7 @@ func openReader(t *testing.T, rawURL string) *reader {
 	t.Helper()
 	res, err := http.Get(rawURL)
 	require.NoError(t, err)
-	rd, err := newReader(res.Request, res.Body)
+	rd, err := newReader(res.Request, res.Body, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { rd.Close() })
 	return rd
@@ -79,7 +79,7 @@ func TestReaderRedirectHeadersAndRetry(t *testing.T) {
 	req.Header.Set("X-Source-Key", "secret")
 	res, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	rd, err := newReader(res.Request, res.Body)
+	rd, err := newReader(res.Request, res.Body, false)
 	require.NoError(t, err)
 	defer rd.Close()
 	b, err := io.ReadAll(rd)
@@ -154,7 +154,7 @@ func TestReaderDoesNotLeakHeadersAcrossOrigins(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	res, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	rd, err := newReader(res.Request, res.Body)
+	rd, err := newReader(res.Request, res.Body, false)
 	require.NoError(t, err)
 	defer rd.Close()
 	b, err := io.ReadAll(rd)
@@ -181,4 +181,85 @@ func TestReaderLimitsAndErrors(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+// recording serves a playlist of one-byte TS segments named 0.ts, 1.ts, ... with no ENDLIST.
+func recording(t *testing.T, playlist string, fetched *atomic.Int32) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/index.m3u8" {
+			io.WriteString(w, playlist)
+			return
+		}
+		fetched.Add(1)
+		io.WriteString(w, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".ts"))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL + "/index.m3u8"
+}
+
+func openPlayback(t *testing.T, rawURL string) *reader {
+	t.Helper()
+	res, err := http.Get(rawURL)
+	require.NoError(t, err)
+	rd, err := newReader(res.Request, res.Body, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { rd.Close() })
+	return rd
+}
+
+func TestReaderPlaybackReadsARecordingWithoutEndlistFromStartToEnd(t *testing.T) {
+	playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+	for i := 0; i < 6; i++ {
+		playlist += fmt.Sprintf("#EXTINF:1,\n%d.ts\n", i)
+	}
+	var fetched atomic.Int32
+	rawURL := recording(t, playlist, &fetched)
+
+	live := openReader(t, rawURL)
+	seg, _, err := live.nextSegment()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), seg.sequence, "live starts near the edge")
+
+	started := time.Now()
+	b, err := io.ReadAll(openPlayback(t, rawURL))
+	require.NoError(t, err)
+	require.Equal(t, "012345", string(b), "a recording is read from its first segment")
+	require.Less(t, time.Since(started), 5*time.Second, "ends once the playlist stops growing, before the 30 s stall")
+}
+
+func TestReaderPlaybackCountsAGapEntryAsTheRecordingGrowing(t *testing.T) {
+	var reloads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/index.m3u8" {
+			io.WriteString(w, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".ts"))
+			return
+		}
+		// Each reload adds a gap entry, as many reloads as it takes to call a recording over, then a segment.
+		n := int(reloads.Add(1))
+		playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.ts\n"
+		for i := 1; i < n && i <= playbackStaleReloads+1; i++ {
+			if i <= playbackStaleReloads {
+				playlist += fmt.Sprintf("#EXT-X-GAP\n#EXTINF:1,\n%d.ts\n", i)
+			} else {
+				playlist += fmt.Sprintf("#EXTINF:1,\n%d.ts\n", i)
+			}
+		}
+		io.WriteString(w, playlist)
+	}))
+	t.Cleanup(server.Close)
+
+	b, err := io.ReadAll(openPlayback(t, server.URL+"/index.m3u8"))
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("0%d", playbackStaleReloads+1), string(b))
+}
+
+func TestReaderPlaybackSkipsGaps(t *testing.T) {
+	var fetched atomic.Int32
+	rawURL := recording(t, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.ts\n#EXT-X-GAP\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXT-X-ENDLIST", &fetched)
+
+	b, err := io.ReadAll(openPlayback(t, rawURL))
+	require.NoError(t, err)
+	require.Equal(t, "02", string(b))
+	require.EqualValues(t, 2, fetched.Load(), "a gap has nothing to fetch")
 }

@@ -129,7 +129,7 @@ func TestAESRejectsInvalidCiphertext(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(make([]byte, 16)) }))
 	defer server.Close()
 	req, _ := http.NewRequest("GET", server.URL, nil)
-	rd, err := newReader(req, io.NopCloser(bytes.NewBufferString("#EXTM3U\n#EXT-X-ENDLIST")))
+	rd, err := newReader(req, io.NopCloser(bytes.NewBufferString("#EXTM3U\n#EXT-X-ENDLIST")), false)
 	require.NoError(t, err)
 	defer rd.Close()
 	for _, b := range [][]byte{{1}, make([]byte, 16)} {
@@ -264,5 +264,58 @@ func TestProducerPrefetchOverlapsPlayback(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("prefetch did not stop")
+	}
+}
+
+func TestPlaybackKeepsAGapBetweenPeriodsWithoutWaitingItOut(t *testing.T) {
+	init, segment := mp4Fixture(t, "h264")
+	// A long gap, and one shorter than a segment, which must not be waited out either.
+	for _, tc := range []struct{ target, resume string }{{"2", "20:23:30"}, {"10", "20:23:05"}} {
+		t.Run(tc.resume, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/init":
+					w.Write(init)
+				case "/seg":
+					w.Write(segment)
+				default:
+					io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:"+tc.target+"\n#EXT-X-MAP:URI=\"init\"\n#EXT-X-PROGRAM-DATE-TIME:2026-11-24T20:23:00Z\n#EXTINF:1.1,\nseg\n"+
+						"#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-11-24T"+tc.resume+"Z\n#EXTINF:1.1,\nseg\n#EXT-X-ENDLIST")
+				}
+			}))
+			defer server.Close()
+			resume, _ := time.Parse(time.RFC3339, "2026-11-24T"+tc.resume+"Z")
+			want := resume.Sub(time.Date(2026, 11, 24, 20, 23, 0, 0, time.UTC)) - 1100*time.Millisecond
+
+			jump := func(open func(*http.Response) (core.Producer, error)) (time.Duration, time.Duration) {
+				res, err := http.Get(server.URL + "/index")
+				require.NoError(t, err)
+				p, err := open(res)
+				require.NoError(t, err)
+				defer p.Stop()
+				media := p.GetMedias()[1]
+				clock := media.Codecs[0].ClockRate
+				r, err := p.GetTrack(media, media.Codecs[0])
+				require.NoError(t, err)
+				var last, widest uint32
+				first := true
+				r.Input = func(packet *core.Packet) {
+					if !first {
+						widest = max(widest, packet.Timestamp-last)
+					}
+					first, last = false, packet.Timestamp
+				}
+				started := time.Now()
+				require.ErrorIs(t, p.Start(), io.EOF)
+				return time.Duration(widest) * time.Second / time.Duration(clock), time.Since(started)
+			}
+
+			gap, took := jump(OpenPlayback)
+			require.InDelta(t, want.Seconds(), gap.Seconds(), 0.5, "the recording's next period starts when it was captured")
+			require.Less(t, took, 3500*time.Millisecond, "the gap is not waited out")
+
+			gap, _ = jump(OpenResponse)
+			require.Less(t, gap, time.Second, "live closes the gap up, as before")
+		})
 	}
 }

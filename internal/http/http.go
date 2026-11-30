@@ -38,16 +38,13 @@ func handleHTTP(rawURL string) (core.Producer, error) {
 		return nil, err
 	}
 
-	if rawQuery != "" {
-		query := streams.ParseQuery(rawQuery)
-
-		for _, header := range query["header"] {
-			key, value, _ := strings.Cut(header, ":")
-			req.Header.Add(key, strings.TrimSpace(value))
-		}
+	query := streams.ParseQuery(rawQuery)
+	for _, header := range query["header"] {
+		key, value, _ := strings.Cut(header, ":")
+		req.Header.Add(key, strings.TrimSpace(value))
 	}
 
-	prod, err := do(req)
+	prod, err := do(req, query.Has("playback"))
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +58,8 @@ func handleHTTP(rawURL string) (core.Producer, error) {
 	return prod, nil
 }
 
-func do(req *http.Request) (core.Producer, error) {
+// playback reads a recorded HLS playlist as a recording; an MP4 file is one regardless.
+func do(req *http.Request, playback bool) (core.Producer, error) {
 	res, err := tcp.Do(req)
 	if err != nil {
 		return nil, err
@@ -85,6 +83,9 @@ func do(req *http.Request) (core.Producer, error) {
 
 	switch {
 	case ct == "application/vnd.apple.mpegurl" || ct == "application/x-mpegurl" || ext == "m3u8":
+		if playback {
+			return hls.OpenPlayback(res)
+		}
 		return hls.OpenResponse(res)
 	case ct == "video/mp4" || ct == "audio/mp4" || ct == "application/mp4" || ext == "mp4":
 		return mp4.OpenFileResponse(res)

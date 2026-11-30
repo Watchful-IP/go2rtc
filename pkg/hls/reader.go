@@ -16,6 +16,9 @@ const maxPlaylistSize = 2 << 20
 const maxSegmentSize = 64 << 20
 const maxInitSize = 8 << 20
 
+// A recording whose playlist has no ENDLIST is over once this many reloads bring nothing new.
+const playbackStaleReloads = 3
+
 type reader struct {
 	client   *http.Client
 	request  *http.Request
@@ -29,6 +32,9 @@ type reader struct {
 	init     resource
 	initKey  encryption
 	initData []byte
+	// playback reads a recording: from its first segment, past gaps, to its end.
+	playback bool
+	stale    int
 }
 
 // NewReader retains the byte-stream API for MPEG-TS callers.
@@ -38,17 +44,17 @@ func NewReader(u *url.URL, body io.ReadCloser) (io.Reader, error) {
 		body.Close()
 		return nil, err
 	}
-	return newReader(req, body)
+	return newReader(req, body, false)
 }
 
-func newReader(req *http.Request, body io.ReadCloser) (*reader, error) {
+func newReader(req *http.Request, body io.ReadCloser, playback bool) (*reader, error) {
 	defer body.Close()
 	data, err := readLimited(body, maxPlaylistSize)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(req.Context())
-	r := &reader{client: &http.Client{Timeout: core.ConnDialTimeout, CheckRedirect: checkRedirect}, request: req.Clone(ctx), ctx: ctx, cancel: cancel, lastTime: time.Now()}
+	r := &reader{client: &http.Client{Timeout: core.ConnDialTimeout, CheckRedirect: checkRedirect}, request: req.Clone(ctx), ctx: ctx, cancel: cancel, lastTime: time.Now(), playback: playback}
 	for depth := 0; depth < 5; depth++ {
 		p, err := parsePlaylist(data, r.request.URL)
 		if err != nil {
@@ -57,7 +63,8 @@ func newReader(req *http.Request, body io.ReadCloser) (*reader, error) {
 		}
 		if p.variant == "" {
 			r.playlist = p
-			if !p.end && len(p.segments) > 0 {
+			// Live starts near the edge; a recording starts at its beginning.
+			if !p.end && !playback && len(p.segments) > 0 {
 				duration := time.Duration(0)
 				i := len(p.segments)
 				for i > 0 && duration < 3*p.target {
@@ -114,7 +121,14 @@ func (r *reader) nextSegment() (segment, []byte, error) {
 				return segment{}, nil, errors.New("hls: live window skipped segments; reconnect required")
 			}
 			if s.gap {
-				return segment{}, nil, errors.New("hls: segment gap; reconnect required")
+				if !r.playback {
+					return segment{}, nil, errors.New("hls: segment gap; reconnect required")
+				}
+				// A recording keeps the gap in its timestamps; there is nothing to fetch.
+				r.next = s.sequence + 1
+				r.started = true
+				r.stale = 0
+				continue
 			}
 			data, _, err := r.fetch(s.resource, maxSegmentSize)
 			if err != nil {
@@ -129,9 +143,10 @@ func (r *reader) nextSegment() (segment, []byte, error) {
 			}
 			r.next = s.sequence + 1
 			r.started = true
+			r.stale = 0
 			return s, data, nil
 		}
-		if r.playlist.end {
+		if r.playlist.end || r.playback && r.stale >= playbackStaleReloads {
 			return segment{}, nil, io.EOF
 		}
 		if time.Since(stalled) > max(30*time.Second, 3*r.playlist.target) {
@@ -155,6 +170,7 @@ func (r *reader) nextSegment() (segment, []byte, error) {
 		r.request = r.childRequest(u)
 		r.playlist = p
 		r.lastTime = time.Now()
+		r.stale++
 	}
 }
 

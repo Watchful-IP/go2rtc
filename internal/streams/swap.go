@@ -23,6 +23,8 @@ var (
 	ErrSwapTracks     = errors.New("streams: new source lacks a running track")
 	ErrSwapRaced      = errors.New("streams: producer stopped or reconnected during swap")
 	ErrSwapBusy       = errors.New("streams: another swap of this source is in flight")
+	// Any new connection would start the recording again from its beginning.
+	ErrSwapPlayback = errors.New("streams: a playback source cannot be swapped while it plays")
 )
 
 // holdForBoundary bounds how long new video waits for the old video to finish a picture.
@@ -53,6 +55,9 @@ func swapStatus(err error) int {
 	var invalid errInvalidSource
 	if errors.As(err, &invalid) {
 		return http.StatusBadRequest
+	}
+	if errors.Is(err, ErrSwapPlayback) {
+		return http.StatusConflict
 	}
 	return http.StatusBadGateway
 }
@@ -97,6 +102,10 @@ func (p *Producer) Swap(source string, timeout time.Duration) error {
 		p.mu.Unlock()
 		return ErrSwapBusy
 	}
+	if p.playback || IsPlayback(url) {
+		p.mu.Unlock()
+		return ErrSwapPlayback
+	}
 	p.swapping = make(chan struct{})
 	old := p.conn
 	receivers := append([]*core.Receiver(nil), p.receivers...)
@@ -140,7 +149,7 @@ func (p *Producer) Swap(source string, timeout time.Duration) error {
 	}
 	// The old worker must not redial the connection being retired.
 	p.workerID++
-	p.conn = conn
+	p.setConn(conn, url)
 	p.url = url
 	for i := range pairs {
 		p.receivers[i] = pairs[i].To
@@ -170,6 +179,10 @@ func (p *Producer) SwapBreakFirst(source string, timeout time.Duration) error {
 	if p.swapping != nil {
 		p.mu.Unlock()
 		return ErrSwapBusy
+	}
+	if p.playback || IsPlayback(url) {
+		p.mu.Unlock()
+		return ErrSwapPlayback
 	}
 	p.swapping = make(chan struct{})
 	old, oldURL := p.conn, p.url
@@ -216,7 +229,7 @@ func (p *Producer) SwapBreakFirst(source string, timeout time.Duration) error {
 		// Consumers that bound to the stopped track while no connection was up.
 		core.MoveChildren(&pairs[i].To.Node, &receivers[i].Node)
 	}
-	p.conn = conn
+	p.setConn(conn, url)
 	p.url = url
 	workerID := p.workerID
 	p.mu.Unlock()
@@ -268,12 +281,12 @@ func (p *Producer) runSwapped(conn core.Producer, decided <-chan bool) {
 		return
 	}
 
+	if p.end(conn, err) {
+		return
+	}
 	if err != nil {
 		proto, host := sourceHost(p.url)
 		log.Warn().Err(err).Str("proto", proto).Str("host", host).Caller().Send()
-	}
-	if finite, ok := conn.(core.FiniteProducer); ok && finite.IsFinite() {
-		return
 	}
 	p.reconnect(workerID, 0)
 }

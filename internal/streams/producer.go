@@ -1,6 +1,7 @@
 package streams
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -37,6 +38,8 @@ type Producer struct {
 
 	// Watchful: open while a source swap is in flight; closed when it ends.
 	swapping chan struct{}
+	// Watchful: whether conn was dialled as a playback.
+	playback bool
 }
 
 const SourceTemplate = "{input}"
@@ -67,7 +70,7 @@ func (p *Producer) Dial() error {
 			return err
 		}
 
-		p.conn = conn
+		p.setConn(conn, p.url)
 		p.state = stateMedias
 	}
 
@@ -106,9 +109,18 @@ func (p *Producer) GetTrack(media *core.Media, codec *core.Codec) (*core.Receive
 		}
 	}
 
+	if p.playback && p.state == stateStart {
+		return nil, ErrPlaybackStarted
+	}
+
 	track, err := p.conn.GetTrack(media, codec)
 	if err != nil {
 		return nil, err
+	}
+
+	// Watchful: a recording holds its consumers back rather than drop frames.
+	if p.playback {
+		track.Lossless = true
 	}
 
 	p.receivers = append(p.receivers, track)
@@ -171,22 +183,25 @@ func (p *Producer) start() {
 }
 
 func (p *Producer) worker(conn core.Producer, workerID int) {
-	if err := conn.Start(); err != nil {
-		p.mu.Lock()
-		closed := p.workerID != workerID
-		p.mu.Unlock()
+	err := conn.Start()
 
-		if closed {
-			return
-		}
+	p.mu.Lock()
+	closed := p.workerID != workerID
+	p.mu.Unlock()
+	if closed {
+		return
+	}
 
+	// Watchful: a recording that ends is over; dialling it again would replay it.
+	if p.end(conn, err) {
+		return
+	}
+
+	if err != nil {
 		proto, host := sourceHost(p.url)
 		log.Warn().Err(err).Str("proto", proto).Str("host", host).Caller().Send()
 	}
 
-	if finite, ok := conn.(core.FiniteProducer); ok && finite.IsFinite() {
-		return
-	}
 	p.reconnect(workerID, 0)
 }
 
@@ -254,7 +269,7 @@ func (p *Producer) reconnect(workerID, retry int) {
 	// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
 	_ = p.conn.Stop()
 	// swap connections
-	p.conn = conn
+	p.setConn(conn, p.url)
 
 	go p.worker(conn, workerID)
 }
@@ -308,12 +323,20 @@ func (p *Producer) stop() {
 
 	log.Debug().Msgf("[streams] stop producer url=%s", p.url)
 
+	// Watchful: wake consumers a recording holds back, before its graph nodes close.
+	if p.playback {
+		for _, receiver := range p.receivers {
+			receiver.End(context.Canceled)
+		}
+	}
+
 	if p.conn != nil {
 		_ = p.conn.Stop()
 		p.conn = nil
 	}
 
 	p.state = stateNone
+	p.playback = false
 	p.receivers = nil
 	p.senders = nil
 }
