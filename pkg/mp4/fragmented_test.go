@@ -890,3 +890,61 @@ func TestLiveTrackPerFragmentPlaysTogether(t *testing.T) {
 	require.NotEmpty(t, got[core.CodecMP3])
 	require.Less(t, late, 300*time.Millisecond, "audio arrives with its video, not a fragment later")
 }
+
+func TestLiveChunksWithEveryTrackAreNotHeldBack(t *testing.T) {
+	// CMAF-style live: each fragment has both tracks, sent as it is made (0.1 s apart).
+	init, fragments := fragmentedParts(t, "h264")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(init)
+		for _, fragment := range fragments {
+			_, _ = w.Write(fragment)
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	p, err := OpenResponse(res, false)
+	require.NoError(t, err)
+	defer p.Stop()
+	var start time.Time
+	var late time.Duration
+	for _, media := range p.GetMedias() {
+		codec := media.Codecs[0]
+		r, err := p.GetTrack(media, codec)
+		require.NoError(t, err)
+		r.Input = func(packet *core.Packet) {
+			timing, _ := core.GetSampleTiming(packet)
+			at := time.Duration(float64(timing.DecodeTime) / float64(codec.ClockRate) * float64(time.Second))
+			if start.IsZero() {
+				start = time.Now().Add(-at)
+			}
+			late = max(late, time.Since(start)-at)
+		}
+	}
+	require.ErrorIs(t, p.Start(), io.EOF)
+	// Held back, it runs about 120 ms late here; released at once, under 10 ms.
+	require.Less(t, late, 60*time.Millisecond, "a chunk with every track waits for nothing")
+}
+
+func TestPlayableVideoNearTheOpenDeadlineStillOpens(t *testing.T) {
+	defer func(d time.Duration) { openTimeout = d }(openTimeout)
+	openTimeout = 300 * time.Millisecond
+	// Video just before the deadline, audio never.
+	init, fragments := fragmentedParts(t, "piff")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(init)
+		w.(http.Flusher).Flush()
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write(fragments[0])
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	p, err := OpenResponse(res, false)
+	require.NoError(t, err, "the video arrived in time; waiting for audio is gathering's to bound")
+	_ = p.Stop()
+}

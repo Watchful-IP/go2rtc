@@ -46,6 +46,8 @@ type FragmentedProducer struct {
 	// ids maps each media's codec to its track; a later compatible moov replaces dem, whose
 	// codecs are not the ones the receivers hold.
 	ids map[*core.Codec]uint32
+	// deadline closes the body if opening finds nothing playable in time.
+	deadline *time.Timer
 	// clocks are the tracks' codec clocks, taken before the reading goroutine owns dem.
 	clocks map[uint32]uint32
 	first  Batch
@@ -218,12 +220,10 @@ func OpenFragmented(r *bufio.Reader, body io.Closer, playback bool) (*Fragmented
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &FragmentedProducer{r: r, body: body, playback: playback, ctx: ctx, cancel: cancel}
 	// A source that keeps sending but never anything playable must not hold the stream's
-	// opening forever.
-	deadline := time.AfterFunc(openTimeout, func() { _ = body.Close() })
+	// opening forever; the deadline ends with the first playable batch.
+	p.deadline = time.AfterFunc(openTimeout, func() { _ = body.Close() })
 	medias, err := p.open()
-	if !deadline.Stop() && err == nil {
-		err = errors.New("mp4: no playable fragment in time")
-	}
+	p.deadline.Stop()
 	if err != nil {
 		p.close()
 		return nil, err
@@ -267,8 +267,7 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 					return nil, err
 				}
 				if len(p.first.Samples) > 0 {
-					p.startReading(len(medias))
-					return medias, nil
+					return medias, p.startReading(len(medias))
 				}
 			}
 			if p.first, err = p.next(); err != nil {
@@ -277,8 +276,7 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 				}
 				return nil, err
 			}
-			p.startReading(len(medias))
-			return medias, nil
+			return medias, p.startReading(len(medias))
 		case "moof":
 			return nil, errors.New("mp4: fragment before initialization")
 		default:
@@ -293,7 +291,10 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 }
 
 // startReading starts the goroutine that reads ahead, then gathers the opening fragments.
-func (p *FragmentedProducer) startReading(tracks int) {
+func (p *FragmentedProducer) startReading(tracks int) error {
+	if !p.deadline.Stop() {
+		return errors.New("mp4: no playable fragment in time")
+	}
 	p.tracks = tracks
 	p.batches = make(chan fragmentResult)
 	p.reading.Add(1)
@@ -312,6 +313,7 @@ func (p *FragmentedProducer) startReading(tracks int) {
 		}
 	}()
 	p.pending = p.gather(&p.first)
+	return nil
 }
 
 // gather merges the fragments after a period's first into it until it has every track. A
@@ -621,6 +623,15 @@ func (p *FragmentedProducer) Start() error {
 // video fragment before releasing the audio beside it. It waits a quarter second at most
 // for each, so a silent track holds nothing back, and returns what did not belong.
 func (p *FragmentedProducer) overlap(b *Batch) *fragmentResult {
+	ids := make(map[uint32]bool)
+	for _, s := range b.Samples {
+		ids[s.TrackID] = true
+	}
+	if len(ids) >= p.tracks {
+		// It has every track already (CMAF chunks): nothing to wait for.
+		return nil
+	}
+	end := latest(b.Samples)
 	for i := 0; i < 4; i++ {
 		wait := time.NewTimer(250 * time.Millisecond)
 		select {
@@ -631,7 +642,7 @@ func (p *FragmentedProducer) overlap(b *Batch) *fragmentResult {
 			return nil
 		case result := <-p.batches:
 			wait.Stop()
-			if result.err != nil || result.batch.Discontinuity || earliest(result.batch.Samples) >= latest(b.Samples) {
+			if result.err != nil || result.batch.Discontinuity || earliest(result.batch.Samples) >= end {
 				return &result
 			}
 			b.Samples = append(b.Samples, result.batch.Samples...)
