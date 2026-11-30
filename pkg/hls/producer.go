@@ -20,14 +20,23 @@ func OpenURL(u *url.URL, body io.ReadCloser) (core.Producer, error) {
 		body.Close()
 		return nil, err
 	}
-	return open(req, body)
+	return open(req, body, false)
 }
 
 // OpenResponse preserves request headers and the final redirected playlist URL.
-func OpenResponse(res *http.Response) (core.Producer, error) { return open(res.Request, res.Body) }
+func OpenResponse(res *http.Response) (core.Producer, error) {
+	return open(res.Request, res.Body, false)
+}
 
-func open(req *http.Request, body io.ReadCloser) (core.Producer, error) {
-	rd, err := newReader(req, body)
+// OpenPlayback reads a recording rather than a live stream: from its first segment, to its
+// ENDLIST or until the playlist stops growing, with gaps in the recording kept as gaps in
+// the timestamps rather than waited out or closed up.
+func OpenPlayback(res *http.Response) (core.Producer, error) {
+	return open(res.Request, res.Body, true)
+}
+
+func open(req *http.Request, body io.ReadCloser, playback bool) (core.Producer, error) {
+	rd, err := newReader(req, body, playback)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +97,7 @@ func (p *Producer) Start() error {
 	for _, r := range p.Receivers {
 		receivers[p.dem.GetTrackID(r.Codec)] = r
 	}
+	firstProgram, programTime := p.segment.programTime, p.segment.programTime
 	next := make(chan sampleBatch)
 	finished := make(chan struct{})
 	go func() { defer close(finished); p.readSegments(next) }()
@@ -120,14 +130,22 @@ func (p *Producer) Start() error {
 		if reset {
 			epoch = times[samples[0].Packet]
 			periodOffset = timelineEnd
+			// A recording's next period starts when it was captured, not where the last one ended.
+			if p.rd.playback && !firstProgram.IsZero() && !programTime.IsZero() {
+				periodOffset = max(periodOffset, programTime.Sub(firstProgram))
+			}
 			reset = false
 		}
 		for _, s := range samples {
 			elapsed := periodOffset + times[s.Packet] - epoch
-			if elapsed < 0 || elapsed-time.Since(start) > time.Minute {
+			if hole := elapsed - timelineEnd; p.rd.playback && hole > playbackGap {
+				start = start.Add(-hole)
+			}
+			ahead := elapsed - time.Since(start)
+			if elapsed < 0 || ahead > time.Minute {
 				return errors.New("hls: timestamp discontinuity; reconnect required")
 			}
-			if err := p.rd.wait(elapsed - time.Since(start)); err != nil {
+			if err := p.rd.wait(ahead); err != nil {
 				return err
 			}
 			timelineEnd = max(timelineEnd, elapsed+time.Duration(s.Duration)*time.Second/time.Duration(s.TimeScale))
@@ -156,6 +174,7 @@ func (p *Producer) Start() error {
 			if batch.err != nil {
 				return batch.err
 			}
+			programTime = batch.programTime
 			if batch.discontinuity {
 				reset = true
 				lastDecode = make(map[uint32]uint64)
@@ -166,9 +185,14 @@ func (p *Producer) Start() error {
 	}
 }
 
+// A recording resuming this long after its timeline ended has a gap: the gap stays in the
+// timestamps, but playing on needn't wait it out.
+const playbackGap = time.Second
+
 type sampleBatch struct {
 	samples       []mp4.Sample
 	discontinuity bool
+	programTime   time.Time
 	err           error
 }
 
@@ -213,7 +237,7 @@ func (p *Producer) readSegment() sampleBatch {
 	}
 	p.segment = seg
 	samples, err := p.dem.Demux(data)
-	return sampleBatch{samples, discontinuity, err}
+	return sampleBatch{samples, discontinuity, seg.programTime, err}
 }
 
 type trackOrigin struct{ input, output uint64 }

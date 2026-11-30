@@ -62,6 +62,34 @@ streams:
 - **Telegram Desktop App** > Any public or private channel or group (where you admin) > Live stream > Start with... > Start streaming.
 - **YouTube** > Create > Go live > Stream latency: Ultra low-latency > Copy: Stream URL + Stream key.
 
+## Playback sources
+
+**Watchful fork.** Add `#playback` to a source that is a recording rather than a live
+camera: RTSP playback, a recorded HLS playlist, or an `ffmpeg:` input reading either.
+
+```yaml
+streams:
+  clip1: https://vms/recordings/vod.m3u8?start=1732479829#playback
+  clip2: rtsp://nvr/Streaming/tracks/101?starttime=20261124T202349Z#playback
+  clip3: ffmpeg:rtsp://nvr/playback/1#video=copy#playback
+```
+
+- The source is read once. When it ends the stream ends: consumers get the end of
+  the recording (`stream.mp4` closes, MSE and MJPEG clients get an end message)
+  instead of go2rtc dialling it again, which would replay it from its start.
+- Its tracks are lossless: a slow consumer holds the source back rather than drop frames.
+- Once it plays it takes no new tracks: ask for every codec before it starts (RTSP would
+  reconnect to add one, restarting the recording).
+- It cannot be swapped while it plays (`PATCH …&swap=1` answers 409): any new connection
+  would start the recording again from its beginning.
+- A recorded HLS playlist is read from its first segment even without `#EXT-X-ENDLIST`,
+  ends once its playlist stops growing, skips `#EXT-X-GAP` segments, and keeps gaps in
+  the recording (including across discontinuities, by `#EXT-X-PROGRAM-DATE-TIME`) as gaps
+  in the timestamps without waiting them out.
+
+Sources that know they are finite (`milestone://` and `exacq://` playback, MP4 files over
+HTTP) behave this way without the option.
+
 ## Preload stream
 
 [`new in v1.9.11`](https://github.com/AlexxIT/go2rtc/releases/tag/v1.9.11)

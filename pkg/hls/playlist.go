@@ -21,6 +21,8 @@ type segment struct {
 	duration                time.Duration
 	gap                     bool
 	key, initKey            encryption
+	// When the segment's first sample was captured, from EXT-X-PROGRAM-DATE-TIME; zero when unknown.
+	programTime time.Time
 }
 type playlist struct {
 	segments []segment
@@ -41,6 +43,7 @@ func parsePlaylist(data []byte, base *url.URL) (*playlist, error) {
 	var duration time.Duration
 	var rangeValue string
 	var variant, gap bool
+	var programTime time.Time
 	for _, raw := range lines[1:] {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -95,6 +98,8 @@ func parsePlaylist(data []byte, base *url.URL) (*playlist, error) {
 			return nil, fmt.Errorf("hls: %s requires ffmpeg", tag)
 		case "#EXT-X-GAP":
 			gap = true
+		case "#EXT-X-PROGRAM-DATE-TIME":
+			programTime = parseProgramTime(value)
 		case "#EXT-X-ENDLIST":
 			p.end = true
 		default:
@@ -119,7 +124,11 @@ func parsePlaylist(data []byte, base *url.URL) (*playlist, error) {
 			if e != nil {
 				return nil, e
 			}
-			p.segments = append(p.segments, segment{r, init, seq, disc, duration, gap, key, initKey})
+			// A later segment of the same period follows on from the one before it.
+			if n := len(p.segments); programTime.IsZero() && n > 0 && p.segments[n-1].discontinuity == disc && !p.segments[n-1].programTime.IsZero() {
+				programTime = p.segments[n-1].programTime.Add(p.segments[n-1].duration)
+			}
+			p.segments = append(p.segments, segment{r, init, seq, disc, duration, gap, key, initKey, programTime})
 			if seq == math.MaxUint64 {
 				return nil, errors.New("hls: media sequence overflow")
 			}
@@ -128,6 +137,7 @@ func parsePlaylist(data []byte, base *url.URL) (*playlist, error) {
 			rangeValue = ""
 			duration = 0
 			gap = false
+			programTime = time.Time{}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("hls: invalid %s", tag)
@@ -140,6 +150,17 @@ func parsePlaylist(data []byte, base *url.URL) (*playlist, error) {
 		return nil, errors.New("hls: mixed master and media playlist")
 	}
 	return p, nil
+}
+
+// parseProgramTime accepts RFC 3339 and the common offset without a colon; anything else is
+// unknown rather than an error, since live playback never needed the tag.
+func parseProgramTime(s string) time.Time {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999Z0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 func seconds(s string) (time.Duration, error) {
