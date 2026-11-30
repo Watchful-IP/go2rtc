@@ -979,3 +979,57 @@ func TestATrickledInitializationMeetsTheOpenDeadline(t *testing.T) {
 		t.Fatal("a trickled initialization held the opening")
 	}
 }
+
+func TestLargeG711SamplesAreSplit(t *testing.T) {
+	// A 40,000-byte A-law sample (5 s at 8 kHz), too large for a FLAC frame.
+	d := &Demuxer{tracks: map[uint32]*track{1: {codec: &core.Codec{Name: core.CodecPCMA, ClockRate: 8000, Channels: 1}, scale: 8000, description: 1}}}
+	samples, err := d.samples(1, d.tracks[1], make([]byte, 40000), 8000, 40000, 0)
+	require.NoError(t, err)
+	require.Len(t, samples, 40)
+	next := uint64(8000)
+	for _, s := range samples {
+		require.LessOrEqual(t, len(s.Packet.Payload), 1024)
+		require.Equal(t, next, s.DecodeTime, "chunks follow on")
+		next += uint64(s.Duration)
+	}
+	require.Equal(t, uint64(48000), next, "and keep the sample's duration")
+}
+
+func TestSlowRangeProbeDecidesAtTheFirstDecidingBox(t *testing.T) {
+	// The progressive file's mdat header arrives at once, the rest of the probe never.
+	data := fixture(t, "progressive")
+	defer func(wait time.Duration) { sniffWait = wait }(sniffWait)
+	sniffWait = 100 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Range") {
+		case "":
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		case "bytes=0-1048575":
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[:64])
+			w.(http.Flusher).Flush()
+		default:
+			http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+			return
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	started := time.Now()
+	p, err := OpenResponse(res, false)
+	require.NoError(t, err)
+	defer p.Stop()
+	require.IsType(t, &FileProducer{}, p)
+	require.Less(t, time.Since(started), 3*time.Second)
+}

@@ -165,12 +165,9 @@ func rangeSniff(res *http.Response) (fragmented, ok bool) {
 	if head.StatusCode != http.StatusPartialContent || !strings.HasPrefix(head.Header.Get("Content-Range"), "bytes 0-") {
 		return false, false
 	}
-	data, err := io.ReadAll(io.LimitReader(head.Body, 1<<20))
-	if err != nil || len(data) == 0 {
-		return false, false
-	}
-	// A short answer that ends before a deciding box decides nothing.
-	return sniffBoxes(bufio.NewReaderSize(bytes.NewReader(data), 1<<20))
+	// Decided as soon as a deciding box arrives; a short answer that ends before one
+	// decides nothing.
+	return sniffBoxes(bufio.NewReaderSize(io.LimitReader(head.Body, 1<<20), 1<<20))
 }
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented

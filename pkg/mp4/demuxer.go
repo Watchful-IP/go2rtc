@@ -301,11 +301,11 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 				return nil, 0, errSampleOutsideMdat
 			}
 			if t.codec != nil {
-				sample, err := d.sample(id, t, data[pos:end], ts, dur, cts)
+				samples, err := d.samples(id, t, data[pos:end], ts, dur, cts)
 				if err != nil {
 					return nil, 0, err
 				}
-				out = append(out, sample)
+				out = append(out, samples...)
 			}
 			pos = end
 			ts += uint64(dur)
@@ -315,6 +315,35 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 		}
 	}
 	return out, pos, nil
+}
+
+// samples times one sample of track t, splitting G.711 into packets of at most 1024
+// samples a channel: a muxer can put seconds of it in one sample, which FLAC (the MP4
+// consumer's G.711 output) cannot frame.
+func (d *Demuxer) samples(id uint32, t *track, raw []byte, ts uint64, dur uint32, cts int64) ([]Sample, error) {
+	chunk := 0
+	if t.codec.Name == core.CodecPCMA || t.codec.Name == core.CodecPCMU {
+		chunk = 1024 * max(1, int(t.codec.Channels))
+	}
+	if chunk == 0 || len(raw) <= chunk {
+		sample, err := d.sample(id, t, raw, ts, dur, cts)
+		if err != nil {
+			return nil, err
+		}
+		return []Sample{sample}, nil
+	}
+	var out []Sample
+	for at := 0; at < len(raw); at += chunk {
+		end := min(at+chunk, len(raw))
+		from := uint64(dur) * uint64(at) / uint64(len(raw))
+		to := uint64(dur) * uint64(end) / uint64(len(raw))
+		sample, err := d.sample(id, t, raw[at:end], ts+from, uint32(max(to-from, 1)), cts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sample)
+	}
+	return out, nil
 }
 
 // sample times one sample of track t from its raw payload and source times.

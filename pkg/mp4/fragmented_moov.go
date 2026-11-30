@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"errors"
+	"math"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 )
@@ -34,11 +35,6 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		if t == nil || t.codec == nil || stbl.Stsz == nil || stbl.Stsz.GetNrSamples() == 0 {
 			continue
 		}
-		if t.codec.Name == core.CodecPCMA || t.codec.Name == core.CodecPCMU {
-			// QuickTime tables count a G.711 sample per byte: its first fragment is left
-			// out, and the audio starts with the fragments after the moov.
-			continue
-		}
 		samples, err := tableSamples(stbl, []fileExtent{extent}, true)
 		if err != nil {
 			return nil, err
@@ -51,14 +47,19 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		}
 		t.ctsShift = -low
 		t.timeShift = startShift(samples[0].timing.DecodeTime+t.lead, uint64(t.ctsShift))
+		if t.codec.Name == core.CodecPCMA || t.codec.Name == core.CodecPCMU {
+			// QuickTime tables count a G.711 sample per byte: runs of them, contiguous in
+			// the file and in time, are read as one sample and split into packets.
+			samples = joinRuns(samples)
+		}
 		for _, s := range samples {
 			at := s.offset - int64(pos)
 			ts := s.timing.DecodeTime + t.lead + t.timeShift
-			sample, err := d.sample(trak.Tkhd.TrackID, t, mdat[at:at+int64(s.size)], ts, s.timing.Duration, int64(int32(s.timing.CompositionOffset))+t.ctsShift)
+			read, err := d.samples(trak.Tkhd.TrackID, t, mdat[at:at+int64(s.size)], ts, s.timing.Duration, int64(int32(s.timing.CompositionOffset))+t.ctsShift)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, sample)
+			out = append(out, read...)
 		}
 		t.seen = true
 	}
@@ -112,5 +113,23 @@ func withoutBox(data []byte, name string) []byte {
 		out = append(out, p...)
 	}
 	out[0], out[1], out[2], out[3] = byte(len(out)>>24), byte(len(out)>>16), byte(len(out)>>8), byte(len(out))
+	return out
+}
+
+// joinRuns merges samples that follow on from each other in the file and in time.
+func joinRuns(samples []fileSample) []fileSample {
+	var out []fileSample
+	for _, s := range samples {
+		if n := len(out); n > 0 {
+			last := &out[n-1]
+			if last.offset+int64(last.size) == s.offset && last.timing.DecodeTime+uint64(last.timing.Duration) == s.timing.DecodeTime &&
+				uint64(last.size)+uint64(s.size) <= maxFileSampleSize && uint64(last.timing.Duration)+uint64(s.timing.Duration) <= math.MaxUint32 {
+				last.size += s.size
+				last.timing.Duration += s.timing.Duration
+				continue
+			}
+		}
+		out = append(out, s)
+	}
 	return out
 }

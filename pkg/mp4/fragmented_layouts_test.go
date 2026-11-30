@@ -161,19 +161,37 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		require.Equal(t, core.CodecH264, p.Medias[0].Codecs[0].Name)
 	})
 	t.Run("G.711 with the first fragment in the moov", func(t *testing.T) {
-		// QuickTime tables hold a G.711 sample per byte: that first fragment's audio is
-		// left out, and the video plays whole.
+		// QuickTime tables hold a G.711 sample per byte: the opening audio is read whole,
+		// in packets of at most 1024 bytes, and the video plays whole.
 		path := filepath.Join(t.TempDir(), "alaw.mov")
 		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-f", "mov", "-movflags", "frag_keyframe", path).CombinedOutput()
 		require.NoError(t, err, string(out))
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
 		p := openStream(t, data, true)
-		got := record(t, p)
+		var bytes, largest int
+		media := p.Medias[1]
+		require.Equal(t, core.CodecPCMA, media.Codecs[0].Name)
+		r, err := p.GetTrack(media, media.Codecs[0])
+		require.NoError(t, err)
+		r.Input = func(packet *core.Packet) { bytes += len(packet.Payload); largest = max(largest, len(packet.Payload)) }
+		video := p.Medias[0]
+		vr, err := p.GetTrack(video, video.Codecs[0])
+		require.NoError(t, err)
+		frames := 0
+		vr.Input = func(*core.Packet) { frames++ }
 		require.ErrorIs(t, p.Start(), io.EOF)
-		require.Len(t, got[core.CodecH264], 11)
-		// Read from the moov's tables it would be a packet per byte (6655 here).
-		require.Less(t, len(got[core.CodecPCMA]), 100)
+		require.Equal(t, 11, frames)
+		b, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=size", "-of", "csv=p=0", path).Output()
+		require.NoError(t, err)
+		want := 0
+		for _, line := range strings.Fields(string(b)) {
+			var n int
+			_, _ = fmt.Sscan(line, &n)
+			want += n
+		}
+		require.Equal(t, want, bytes, "every byte of the audio, the opening fragment's included")
+		require.LessOrEqual(t, largest, 1024)
 	})
 	t.Run("ffmpeg HLS fMP4 init and segments", func(t *testing.T) {
 		// The hls muxer pairs an empty edit with a media start for B-frames; tracks start
