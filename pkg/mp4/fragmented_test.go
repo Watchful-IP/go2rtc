@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -453,7 +455,11 @@ func TestProbeRefusesUnsupportedVideoAndReadsG711AndOpus(t *testing.T) {
 	ambisonic := opus(2, 0)
 	at := bytes.Index(ambisonic, []byte("Opus")) + 4 + 16
 	binary.BigEndian.PutUint16(ambisonic[at:], 16)
-	for _, b := range [][]byte{opus(6, 1), ambisonic, bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)} {
+	// Output gain the muxer cannot carry (-6 dB).
+	gain := opus(2, 0)
+	at = bytes.Index(gain, []byte("dOps")) + 4 + 8
+	binary.BigEndian.PutUint16(gain[at:], uint16(0xfa00))
+	for _, b := range [][]byte{opus(6, 1), ambisonic, gain, bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)} {
 		medias, err = (&Demuxer{}).Probe(b)
 		require.NoError(t, err)
 		require.Len(t, medias, 1, "surround Opus, or Opus without dOps, drops the track rather than pass as stereo")
@@ -1076,5 +1082,43 @@ func TestRangeProbeAsksForWhatTheFileReaderReads(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		_ = res.Body.Close()
 		t.Fatal("a range probe larger than the server serves held the opening")
+	}
+}
+
+func TestALiveTrackAskedForWhilePlayingGetsPackets(t *testing.T) {
+	// A first viewer wants video; a second, joining later, wants the audio as well.
+	p := openStream(t, fixture(t, "piff"), false)
+	video, err := p.GetTrack(p.Medias[0], p.Medias[0].Codecs[0])
+	require.NoError(t, err)
+	first := make(chan struct{})
+	var once sync.Once
+	video.Input = func(*core.Packet) { once.Do(func() { close(first) }) }
+	done := make(chan error, 1)
+	go func() { done <- p.Start() }()
+	<-first
+	audio, err := p.GetTrack(p.Medias[1], p.Medias[1].Codecs[0])
+	require.NoError(t, err)
+	// Attached as a consumer attaches, through the receiver's own child list.
+	var got atomic.Int32
+	sender := core.NewSender(p.Medias[1], p.Medias[1].Codecs[0])
+	sender.Handler = func(*core.Packet) { got.Add(1) }
+	sender.HandleRTP(audio)
+	require.ErrorIs(t, <-done, io.EOF)
+	sender.Close()
+	sender.Wait()
+	require.Positive(t, got.Load())
+}
+
+func TestARecordingPlayedDirectlyEndsItsTracks(t *testing.T) {
+	// Played without a stream around it, the recording still ends its tracks at its end.
+	p := openStream(t, fixture(t, "piff"), true)
+	r, err := p.GetTrack(p.Medias[0], p.Medias[0].Codecs[0])
+	require.NoError(t, err)
+	require.ErrorIs(t, p.Start(), io.EOF)
+	select {
+	case <-r.Done():
+		require.NoError(t, r.EndError())
+	default:
+		t.Fatal("the track did not end with the recording")
 	}
 }

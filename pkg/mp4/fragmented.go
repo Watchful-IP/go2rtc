@@ -48,6 +48,10 @@ type FragmentedProducer struct {
 	ids map[*core.Codec]uint32
 	// deadline closes the body if opening finds nothing playable in time.
 	deadline *time.Timer
+	// receivers maps track IDs to the tracks asked for, under tracksMu, which GetTrack
+	// also holds while it adds one.
+	tracksMu  sync.Mutex
+	receivers map[uint32]*core.Receiver
 	// clocks are the tracks' codec clocks, taken before the reading goroutine owns dem.
 	clocks map[uint32]uint32
 	first  Batch
@@ -569,37 +573,58 @@ func truncated(err error) error {
 }
 
 func (p *FragmentedProducer) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	p.tracksMu.Lock()
+	defer p.tracksMu.Unlock()
 	for _, r := range p.Receivers {
 		if r.Codec == codec {
 			return r, nil
 		}
 	}
 	r, err := p.Connection.GetTrack(media, codec)
-	if err == nil && p.playback {
+	if err != nil {
+		return nil, err
+	}
+	if p.playback {
 		// A recording holds its consumers back rather than drop frames.
 		r.Lossless = true
 	}
-	return r, err
+	// A track asked for while the stream runs (a second viewer wanting audio) is found by
+	// the next packet of it.
+	if p.receivers == nil {
+		p.receivers = make(map[uint32]*core.Receiver)
+	}
+	p.receivers[p.ids[codec]] = r
+	return r, nil
+}
+
+func (p *FragmentedProducer) receiver(trackID uint32) *core.Receiver {
+	p.tracksMu.Lock()
+	defer p.tracksMu.Unlock()
+	return p.receivers[trackID]
 }
 
 // IsFinite: a recording is read once; a live stream that ends is reconnected.
 func (p *FragmentedProducer) IsFinite() bool { return p.playback }
 
-func (p *FragmentedProducer) Start() error {
-	receivers := make(map[uint32]*core.Receiver)
-	for _, r := range p.Receivers {
-		receivers[p.ids[r.Codec]] = r
-	}
+func (p *FragmentedProducer) Start() (err error) {
 	timeline := newTimeline(p.clocks, p.ID)
 	timeline.Pace = !p.playback
 	timeline.Wait = p.wait
 	timeline.Write = func(trackID uint32, packet *core.Packet) {
 		p.Recv += len(packet.Payload)
-		if r := receivers[trackID]; r != nil {
+		if r := p.receiver(trackID); r != nil {
 			r.WriteRTP(packet)
 		}
 	}
-	defer func() { p.close(); p.reading.Wait() }()
+	defer func() {
+		p.close()
+		p.reading.Wait()
+		if p.playback {
+			// A recording's end is its tracks' end, for consumers that play it directly
+			// rather than through a stream.
+			p.endTracks(result(err))
+		}
+	}()
 	batch, pending := p.first, p.pending
 	p.first, p.pending = Batch{}, nil
 	for {
@@ -696,8 +721,29 @@ func (p *FragmentedProducer) close() {
 }
 
 func (p *FragmentedProducer) Stop() error {
+	if p.playback {
+		// Wake lossless consumers before the graph closes, so Start is not left blocked.
+		p.endTracks(context.Canceled)
+	}
 	p.close()
 	return p.Connection.Stop()
+}
+
+func (p *FragmentedProducer) endTracks(err error) {
+	p.tracksMu.Lock()
+	receivers := append([]*core.Receiver(nil), p.Receivers...)
+	p.tracksMu.Unlock()
+	for _, r := range receivers {
+		r.End(err)
+	}
+}
+
+// result is a recording's end as its tracks see it: reaching the end is no error.
+func result(err error) error {
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 // idleReader closes a stream that sends nothing for too long. Only time spent inside Read

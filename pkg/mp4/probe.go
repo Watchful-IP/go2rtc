@@ -490,7 +490,7 @@ func editLeadIn(data []byte, trak box, movieScale, scale uint32) uint64 {
 }
 
 // simpleOpus reports whether an Opus sample entry's dOps describes one or two channels with
-// channel mapping family 0.
+// channel mapping family 0 and no output gain.
 func simpleOpus(data []byte, entry box) bool {
 	cs, err := boxes(data, entry.payload+28, entry.end)
 	if err != nil {
@@ -499,7 +499,9 @@ func simpleOpus(data []byte, entry box) bool {
 	for _, c := range cs {
 		if c.name == "dOps" {
 			// Version, OutputChannelCount, PreSkip, InputSampleRate, OutputGain, ChannelMappingFamily.
-			return len(c.data) >= 11 && c.data[1] >= 1 && c.data[1] <= 2 && c.data[10] == 0
+			// The muxer writes no gain, so a track that needs one is dropped, not played
+			// at the wrong level.
+			return len(c.data) >= 11 && c.data[1] >= 1 && c.data[1] <= 2 && c.data[8] == 0 && c.data[9] == 0 && c.data[10] == 0
 		}
 	}
 	return false
