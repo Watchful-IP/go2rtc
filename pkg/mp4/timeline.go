@@ -36,6 +36,8 @@ type Timeline struct {
 	reset                            bool
 	lastDecode                       map[uint32]uint64
 	origins                          map[uint32]trackOrigin
+	// presentEnd is when the last packet played finishes presenting.
+	presentEnd time.Duration
 	// lags holds back, for the period, a track that started before it.
 	lags map[uint32]time.Duration
 }
@@ -117,6 +119,13 @@ func (t *Timeline) Push(b Batch) error {
 	if t.reset {
 		t.epoch = times[samples[0].Packet]
 		t.periodOffset = t.timelineEnd
+		// Nor may it present anything before the last period finished presenting:
+		// reordered frames show after their decode end.
+		for _, s := range samples {
+			timing, _ := core.GetSampleTiming(s.Packet)
+			at := times[s.Packet] - t.epoch + clockEnd(uint64(timing.CompositionOffset), t.clocks[s.TrackID])
+			t.periodOffset = max(t.periodOffset, t.presentEnd-at)
+		}
 		if t.Playback {
 			// A recording's next period starts after any gap declared before it, and when it
 			// was captured, not where the last one ended.
@@ -170,6 +179,7 @@ func (t *Timeline) Push(b Batch) error {
 		// The packet can last longer than its source sample (sub-tick rounding debt);
 		// the next period starts after whichever ends later.
 		t.timelineEnd = max(t.timelineEnd, clockEnd(timing.DecodeTime+uint64(timing.Duration), t.clocks[s.TrackID]))
+		t.presentEnd = max(t.presentEnd, clockEnd(timing.DecodeTime+uint64(timing.CompositionOffset)+uint64(timing.Duration), t.clocks[s.TrackID]))
 		timing.ClockID = t.clockID
 		core.SetSampleTiming(s.Packet, timing)
 		s.Packet.Timestamp = uint32(timing.DecodeTime) + timing.CompositionOffset

@@ -698,3 +698,28 @@ func TestOneFragmentPeriodsBackToBack(t *testing.T) {
 	require.ErrorIs(t, p.Start(), io.EOF)
 	requireIncreasing(t, got)
 }
+
+func TestFailedRangeProbeWaitsForTheFullGET(t *testing.T) {
+	data := fixture(t, "h264")
+	defer func(wait time.Duration) { sniffWait = wait }(sniffWait)
+	sniffWait = 100 * time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	p, err := OpenResponse(res, true)
+	require.NoError(t, err)
+	defer p.Stop()
+	require.IsType(t, &FragmentedProducer{}, p, "a range probe that fails decides nothing")
+}

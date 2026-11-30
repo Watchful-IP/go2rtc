@@ -115,18 +115,28 @@ func sniff(r *bufio.Reader, res *http.Response) bool {
 		return fragmented
 	case <-timer.C:
 	}
-	// The full GET is slow: look at the file's start by range instead. Only a progressive
-	// file then goes to OpenFileResponse's range reader, which never reads r: the abandoned
-	// peek ends when it closes the body. A fragmented stream still needs its body.
-	if !rangeSniff(res) {
+	// The full GET is slow: look at the file's start by range as well, and take whichever
+	// answers first. Only a range probe that finds a progressive file sends it to
+	// OpenFileResponse's range reader, which never reads r: the abandoned peek ends when
+	// it closes the body. A fragmented stream, or a probe that fails, waits for the body.
+	probe := make(chan bool, 1)
+	go func() {
+		fragmented, ok := rangeSniff(res)
+		if ok && !fragmented {
+			probe <- false
+		}
+	}()
+	select {
+	case fragmented := <-done:
+		return fragmented
+	case <-probe:
 		return false
 	}
-	return <-done
 }
 
 // rangeSniff reports whether the first megabyte of a file, fetched by range, starts a
-// fragmented MP4.
-func rangeSniff(res *http.Response) bool {
+// fragmented MP4; ok is false when it could not be fetched.
+func rangeSniff(res *http.Response) (fragmented, ok bool) {
 	ctx, cancel := context.WithTimeout(res.Request.Context(), 15*time.Second)
 	defer cancel()
 	req := res.Request.Clone(ctx)
@@ -135,17 +145,17 @@ func rangeSniff(res *http.Response) bool {
 	req.Header.Set("Accept-Encoding", "identity")
 	head, err := tcp.Do(req)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer head.Body.Close()
 	if head.StatusCode != http.StatusPartialContent {
-		return false
+		return false, false
 	}
 	data, err := io.ReadAll(io.LimitReader(head.Body, 1<<20))
-	if err != nil {
-		return false
+	if err != nil || len(data) == 0 {
+		return false, false
 	}
-	return sniffFragmented(bufio.NewReaderSize(bytes.NewReader(data), 1<<20))
+	return sniffFragmented(bufio.NewReaderSize(bytes.NewReader(data), 1<<20)), true
 }
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented

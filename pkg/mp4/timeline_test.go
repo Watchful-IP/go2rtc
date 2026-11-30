@@ -114,3 +114,22 @@ func TestTimelineLagKeepsPresentationOrder(t *testing.T) {
 	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2, 600), sample(1, 700)}}))
 	require.Equal(t, []uint32{1, 2}, order)
 }
+
+func TestTimelinePeriodsDoNotOverlapInPresentation(t *testing.T) {
+	// The first period's frame decodes in its first 0.1 s but presents until 0.3 s; the next
+	// period's first frame presents as it decodes.
+	frame := func(offset uint32) Sample {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: 0, Duration: 4800, CompositionOffset: offset})
+		return Sample{TrackID: 1, Packet: packet, DecodeTime: 0, Duration: 4800, TimeScale: 48000}
+	}
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	var presented []uint64
+	timeline.Write = func(_ uint32, packet *core.Packet) {
+		timing, _ := core.GetSampleTiming(packet)
+		presented = append(presented, timing.DecodeTime+uint64(timing.CompositionOffset))
+	}
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{frame(9600)}}))
+	require.NoError(t, timeline.Push(Batch{Discontinuity: true, Samples: []Sample{frame(0)}}))
+	require.GreaterOrEqual(t, presented[1], presented[0]+4800, "the next period presents after the last frame has finished")
+}
