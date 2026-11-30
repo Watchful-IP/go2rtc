@@ -176,7 +176,10 @@ func sniffBoxes(r *bufio.Reader) (fragmented, decided bool) {
 			return false, false
 		}
 		size := uint64(binary.BigEndian.Uint32(header[off:]))
-		if size == 1 && len(header) >= off+16 {
+		if size == 1 {
+			if len(header) < off+16 {
+				return false, false
+			}
 			size = binary.BigEndian.Uint64(header[off+8:])
 		}
 		if size < 8 || size > uint64(r.Size()-off) {
@@ -412,10 +415,11 @@ func (p *FragmentedProducer) next() (Batch, error) {
 				return Batch{}, err
 			}
 			samples, err := p.dem.DemuxAt(data, start-p.origin)
-			// A moof may spread its samples over several mdats (a track in each).
+			// A moof may spread its samples over several mdats (a track in each), with
+			// other boxes between them.
 			for errors.Is(err, errSampleOutsideMdat) {
 				name, size, headerErr := p.header()
-				if headerErr != nil || name != "mdat" || uint64(len(data))+size > maxFragment {
+				if headerErr != nil || name == "moof" || name == "moov" || uint64(len(data))+size > maxFragment {
 					break
 				}
 				box, boxErr := p.box(size, maxFragment)

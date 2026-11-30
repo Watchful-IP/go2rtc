@@ -554,6 +554,13 @@ func TestANewMoovWhileOpeningKeepsTheTracks(t *testing.T) {
 	require.NotEmpty(t, got[core.CodecMP3], "a compatible moov must not leave the receivers on the old demuxer's codecs")
 }
 
+func TestATruncatedLargeBoxHeaderDecidesNothing(t *testing.T) {
+	ftyp := atom("ftyp", []byte("isom"))
+	large := []byte{0, 0, 0, 1, 'm', 'o', 'o', 'v'} // its 64-bit size cut off
+	_, decided := sniffBoxes(bufio.NewReader(bytes.NewReader(append(ftyp, large...))))
+	require.False(t, decided)
+}
+
 func TestALeadingSidxDecidesNothing(t *testing.T) {
 	sniff := func(data []byte) bool { return sniffFragmented(bufio.NewReaderSize(bytes.NewReader(data), 1<<20)) }
 	sidx := atom("sidx", make([]byte, 24))
@@ -755,7 +762,14 @@ func TestShortRangeProbeDecidesNothing(t *testing.T) {
 }
 
 func TestFragmentSpreadOverTwoMdats(t *testing.T) {
-	// One moof whose video samples are in a first mdat and its audio in a second.
+	// One moof whose video samples are in a first mdat and its audio in a second, with or
+	// without a free box between them.
+	for _, between := range [][]byte{nil, atom("free", make([]byte, 12))} {
+		spreadOverTwoMdats(t, between)
+	}
+}
+
+func spreadOverTwoMdats(t *testing.T, between []byte) {
 	init, fragments := fragmentedParts(t, "h264")
 	split := func(fragment []byte) []byte {
 		bs, err := boxes(fragment, 0, len(fragment))
@@ -778,9 +792,9 @@ func TestFragmentSpreadOverTwoMdats(t *testing.T) {
 		}
 		first := int(binary.BigEndian.Uint32(moof[offsets[0]:]))
 		second := int(binary.BigEndian.Uint32(moof[offsets[1]:]))
-		binary.BigEndian.PutUint32(moof[offsets[1]:], uint32(second+8))
+		binary.BigEndian.PutUint32(moof[offsets[1]:], uint32(second+8+len(between)))
 		at := second - first
-		return bytes.Join([][]byte{moof, atom("mdat", payload[:at]), atom("mdat", payload[at:])}, nil)
+		return bytes.Join([][]byte{moof, atom("mdat", payload[:at]), between, atom("mdat", payload[at:])}, nil)
 	}
 	data := append([]byte{}, init...)
 	for _, fragment := range fragments {
