@@ -1185,3 +1185,28 @@ func TestStopAndALateTrackDoNotRace(t *testing.T) {
 	_, err := p.GetTrack(p.Medias[0], p.Medias[0].Codecs[0])
 	require.Error(t, err, "a stopped stream takes no new track")
 }
+
+func TestOverlappingSamplesAreBoundedByWork(t *testing.T) {
+	// 200 runs that each point at the same 1 MB H.264 sample: 200 MB of NAL scanning
+	// from 1 MB of media, past the per-segment work budget.
+	d := &Demuxer{tracks: map[uint32]*track{1: {codec: &core.Codec{Name: core.CodecH264, ClockRate: 90000}, scale: 90000, description: 1, duration: 3000, size: 1 << 20, nalLength: 4}}}
+	nal := make([]byte, 1<<20)
+	binary.BigEndian.PutUint32(nal, 1<<20-4)
+	nal[4] = 0x65
+	parts := [][]byte{atom("tfhd", words(0x020000, 1)), atom("tfdt", words(0, 0))}
+	for i := 0; i < 200; i++ {
+		parts = append(parts, atom("trun", words(1, 1, 0)))
+	}
+	moof := atom("moof", atom("traf", parts...))
+	for at := 0; ; {
+		i := bytes.Index(moof[at:], []byte("trun"))
+		if i < 0 {
+			break
+		}
+		at += i
+		binary.BigEndian.PutUint32(moof[at+12:], uint32(len(moof)+8))
+		at += 4
+	}
+	_, err := d.Demux(append(moof, atom("mdat", nal)...))
+	require.ErrorContains(t, err, "size limit")
+}

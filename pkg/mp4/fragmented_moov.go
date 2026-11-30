@@ -27,7 +27,7 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 	}
 	extent := fileExtent{int64(pos) + header, int64(pos) + int64(len(mdat))}
 	total := 0
-	d.copied = 0
+	d.worked, d.declared = 0, 0
 	for _, trak := range movie.Traks {
 		if trak.Tkhd == nil || trak.Mdia == nil || trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil {
 			continue
