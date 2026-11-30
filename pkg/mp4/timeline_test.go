@@ -1,0 +1,56 @@
+package mp4
+
+import (
+	"testing"
+	"time"
+
+	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/stretchr/testify/require"
+)
+
+func TestTimelineKeepsADeclaredGapBetweenPlaybackPeriods(t *testing.T) {
+	// Two one-second periods of a 48 kHz track whose decode times restart, with a declared
+	// five-second gap between them (and one before the first, which is not kept).
+	period := func(discontinuity bool, gap time.Duration) Batch {
+		b := Batch{Discontinuity: discontinuity, GapBefore: gap}
+		for i := uint64(0); i < 48; i++ {
+			packet := &core.Packet{}
+			core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: i * 1000, Duration: 1000})
+			b.Samples = append(b.Samples, Sample{TrackID: 1, Packet: packet, DecodeTime: i * 1000, Duration: 1000, TimeScale: 48000})
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		playback bool
+		second   uint64
+	}{{true, 6 * 48000}, {false, 48000}} {
+		timeline := NewTimeline(testDemuxer(), core.NewID())
+		timeline.Playback = tc.playback
+		var decodes []uint64
+		timeline.Write = func(_ uint32, packet *core.Packet) {
+			timing, _ := core.GetSampleTiming(packet)
+			decodes = append(decodes, timing.DecodeTime)
+		}
+		require.NoError(t, timeline.Push(period(false, 3*time.Second)))
+		require.NoError(t, timeline.Push(period(true, 5*time.Second)))
+		require.Len(t, decodes, 96)
+		require.Zero(t, decodes[0], "a gap before the recording is not kept")
+		// Within a tick: the period offset is carried in nanoseconds.
+		require.InDelta(t, tc.second, decodes[48], 1, "playback=%v", tc.playback)
+	}
+}
+
+func TestTimelineTakesAnOverlapButNotAJumpBack(t *testing.T) {
+	sample := func(at uint64) Sample {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: at, Duration: 1024})
+		return Sample{TrackID: 1, Packet: packet, DecodeTime: at, Duration: 1024, TimeScale: 48000}
+	}
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	timeline.Write = func(uint32, *core.Packet) {}
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2048)}}))
+	// A sample whose guessed duration was too long (ffmpeg's frag_every_frame).
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(2048)}}))
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{sample(3000)}}))
+	require.ErrorContains(t, timeline.Push(Batch{Samples: []Sample{sample(1000)}}), "moved backwards")
+}

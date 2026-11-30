@@ -58,7 +58,8 @@ func handleHTTP(rawURL string) (core.Producer, error) {
 	return prod, nil
 }
 
-// playback reads a recorded HLS playlist as a recording; an MP4 file is one regardless.
+// playback reads a recorded HLS playlist or fragmented MP4 stream as a recording; a
+// progressive MP4 file is one regardless.
 func do(req *http.Request, playback bool) (core.Producer, error) {
 	res, err := tcp.Do(req)
 	if err != nil {
@@ -88,7 +89,7 @@ func do(req *http.Request, playback bool) (core.Producer, error) {
 		}
 		return hls.OpenResponse(res)
 	case ct == "video/mp4" || ct == "audio/mp4" || ct == "application/mp4" || ext == "mp4":
-		return mp4.OpenFileResponse(res)
+		return mp4.OpenResponse(res, playback)
 	case ct == "image/jpeg":
 		return image.Open(res)
 	case ct == "multipart/x-mixed-replace":
@@ -102,7 +103,7 @@ func do(req *http.Request, playback bool) (core.Producer, error) {
 	if ct == "application/octet-stream" || ct == "" {
 		if header, err := rd.Peek(8); err == nil && string(header[4:8]) == "ftyp" {
 			res.Body = rd
-			return mp4.OpenFileResponse(res)
+			return mp4.OpenResponse(res, playback)
 		}
 		rd.Reset()
 	}

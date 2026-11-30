@@ -319,3 +319,57 @@ func TestPlaybackKeepsAGapBetweenPeriodsWithoutWaitingItOut(t *testing.T) {
 		})
 	}
 }
+
+func TestPlaybackKeepsADeclaredGapAcrossADiscontinuity(t *testing.T) {
+	// EXT-X-GAP segments with no PROGRAM-DATE-TIME, then a discontinuity: their EXTINF
+	// is all that says how long the recording was missing.
+	init, segment := mp4Fixture(t, "h264")
+	for name, gap := range map[string]string{
+		"discontinuity on the gap":    "#EXT-X-DISCONTINUITY\n#EXT-X-GAP\n#EXTINF:3,\ngap\n#EXT-X-GAP\n#EXTINF:2,\ngap\n#EXTINF:1.1,\nseg\n",
+		"discontinuity after the gap": "#EXT-X-GAP\n#EXTINF:3,\ngap\n#EXT-X-GAP\n#EXTINF:2,\ngap\n#EXT-X-DISCONTINUITY\n#EXTINF:1.1,\nseg\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/init":
+					w.Write(init)
+				case "/seg":
+					w.Write(segment)
+				default:
+					io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:1.1,\nseg\n"+gap+"#EXT-X-ENDLIST")
+				}
+			}))
+			defer server.Close()
+			open := func(open func(*http.Response) (core.Producer, error)) (core.Producer, *core.Receiver, uint32) {
+				res, err := http.Get(server.URL + "/index")
+				require.NoError(t, err)
+				p, err := open(res)
+				require.NoError(t, err)
+				media := p.GetMedias()[1]
+				r, err := p.GetTrack(media, media.Codecs[0])
+				require.NoError(t, err)
+				return p, r, media.Codecs[0].ClockRate
+			}
+
+			p, r, clock := open(OpenPlayback)
+			defer p.Stop()
+			var last, widest uint32
+			first := true
+			r.Input = func(packet *core.Packet) {
+				if !first {
+					widest = max(widest, packet.Timestamp-last)
+				}
+				first, last = false, packet.Timestamp
+			}
+			started := time.Now()
+			require.ErrorIs(t, p.Start(), io.EOF)
+			jump := time.Duration(widest) * time.Second / time.Duration(clock)
+			require.InDelta(t, 5, jump.Seconds(), 0.3, "the next period starts after the declared gap")
+			require.Less(t, time.Since(started), 3500*time.Millisecond, "the gap is not waited out")
+
+			live, _, _ := open(OpenResponse)
+			defer live.Stop()
+			require.ErrorContains(t, live.Start(), "segment gap", "live is unchanged")
+		})
+	}
+}

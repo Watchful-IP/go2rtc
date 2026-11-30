@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/hls"
 	"github.com/stretchr/testify/require"
 )
@@ -61,5 +62,28 @@ func TestProgressiveHTTPDispatch(t *testing.T) {
 			defer p.Stop()
 			require.IsType(t, &mp4.FileProducer{}, p)
 		})
+	}
+}
+
+func TestFragmentedHTTPDispatch(t *testing.T) {
+	// A chunked fragmented MP4 without a length, like Nx Witness media.mp4, live or recorded.
+	data, err := os.ReadFile("../../pkg/mp4/testdata/piff.mp4")
+	require.NoError(t, err)
+	for _, contentType := range []string{"video/mp4", "application/octet-stream"} {
+		for _, playback := range []bool{false, true} {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				w.Write(data)
+				w.(http.Flusher).Flush()
+			}))
+			req, _ := http.NewRequest("GET", server.URL+"/rest/v4/devices/camera/media.mp4", nil)
+			p, err := do(req, playback)
+			require.NoError(t, err, contentType)
+			require.IsType(t, &mp4.FragmentedProducer{}, p)
+			require.Equal(t, playback, p.(core.FiniteProducer).IsFinite(), "a #playback stream is read once")
+			require.Len(t, p.GetMedias(), 2)
+			_ = p.Stop()
+			server.Close()
+		}
 	}
 }

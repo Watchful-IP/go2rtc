@@ -78,6 +78,19 @@ func (d *Demuxer) Probe(init []byte) ([]*core.Media, error) {
 			return nil, r.err
 		}
 	}
+	// A video codec it cannot play fails the stream rather than leave it audio only, so the
+	// caller can fall back to ffmpeg (MPEG-4 Part 2, MJPEG).
+	var playable bool
+	var unsupported string
+	for _, t := range tracks {
+		playable = playable || t.codec != nil && t.codec.Kind() == core.KindVideo
+		if t.unsupported != "" {
+			unsupported = t.unsupported
+		}
+	}
+	if unsupported != "" && !playable {
+		return nil, fmt.Errorf("mp4: unsupported video codec %q requires ffmpeg", unsupported)
+	}
 	if len(medias) == 0 {
 		return nil, errors.New("mp4: no supported tracks")
 	}
@@ -143,7 +156,29 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 		skip = 28
 	case "encv", "enca":
 		return 0, nil, errors.New("mp4: encrypted tracks require ffmpeg")
+	case "alaw", "ulaw", "Opus":
+		// G.711 (QuickTime sample entries) and Opus need nothing from their child boxes.
+		if len(entry.data) < 28 {
+			return 0, nil, errInvalidMP4
+		}
+		channels, rate := binary.BigEndian.Uint16(entry.data[16:]), binary.BigEndian.Uint16(entry.data[24:])
+		if channels == 0 || channels > 8 || rate == 0 {
+			return 0, nil, fmt.Errorf("mp4: invalid %s sample entry", entry.name)
+		}
+		switch entry.name {
+		case "alaw":
+			t.codec = &core.Codec{Name: core.CodecPCMA, ClockRate: uint32(rate), Channels: uint8(channels)}
+		case "ulaw":
+			t.codec = &core.Codec{Name: core.CodecPCMU, ClockRate: uint32(rate), Channels: uint8(channels)}
+		default:
+			// Opus always runs at 48 kHz and is described in stereo whatever it carries.
+			t.codec = &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+		}
+		return id, t, nil
 	default:
+		if handler := string(handler.data[8:12]); handler == "vide" {
+			t.unsupported = entry.name
+		}
 		return id, t, nil
 	}
 	if len(entry.data) < skip {
@@ -173,9 +208,21 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 			if len(c.data) < 4 {
 				return 0, nil, errInvalidMP4
 			}
-			conf, err := audioConfig(c.data[4:], 0)
+			objectType, conf, err := audioConfig(c.data[4:], 0)
 			if err != nil {
 				return 0, nil, err
+			}
+			if objectType == 0x69 || objectType == 0x6b {
+				// MPEG-2 or MPEG-1 audio: Nx Witness serves camera audio as MP3.
+				channels, rate := binary.BigEndian.Uint16(entry.data[16:]), binary.BigEndian.Uint16(entry.data[24:])
+				if channels > 255 {
+					channels = 0
+				}
+				if channels == 0 || rate == 0 {
+					return 0, nil, errors.New("mp4: invalid MP3 sample entry")
+				}
+				t.codec = &core.Codec{Name: core.CodecMP3, ClockRate: uint32(rate), Channels: uint8(channels)}
+				break
 			}
 			// Limit to AAC-LC, whose sample duration and channel model the muxer supports.
 			if len(conf) < 2 || conf[0]>>3 != 2 || (conf[0]&7)<<1|conf[1]>>7 >= 13 || conf[1]>>3&15 == 0 || conf[1]&7 != 0 {
@@ -279,10 +326,11 @@ func hevcConfig(data []byte) ([]byte, error) {
 	return conf, nil
 }
 
-// ISO 14496-1 descriptors have variable-length (1 to 4 byte) sizes.
-func audioConfig(data []byte, depth int) ([]byte, error) {
+// ISO 14496-1 descriptors have variable-length (1 to 4 byte) sizes. It returns the
+// decoder's object type indication and its specific info, either of which may be absent.
+func audioConfig(data []byte, depth int) (byte, []byte, error) {
 	if depth > 3 {
-		return nil, errInvalidMP4
+		return 0, nil, errInvalidMP4
 	}
 	for len(data) > 0 {
 		tag := data[0]
@@ -299,17 +347,18 @@ func audioConfig(data []byte, depth int) ([]byte, error) {
 			}
 		}
 		if !done || n > len(data) {
-			return nil, errInvalidMP4
+			return 0, nil, errInvalidMP4
 		}
 		body := data[:n]
 		data = data[n:]
 		skip := 0
+		var objectType byte
 		switch tag {
 		case 5:
-			return body, nil
+			return 0, body, nil
 		case 3:
 			if len(body) < 3 {
-				return nil, errInvalidMP4
+				return 0, nil, errInvalidMP4
 			}
 			flags := body[2]
 			skip = 3
@@ -318,7 +367,7 @@ func audioConfig(data []byte, depth int) ([]byte, error) {
 			}
 			if flags&64 != 0 {
 				if skip >= len(body) {
-					return nil, errInvalidMP4
+					return 0, nil, errInvalidMP4
 				}
 				skip += 1 + int(body[skip])
 			}
@@ -327,21 +376,27 @@ func audioConfig(data []byte, depth int) ([]byte, error) {
 			}
 		case 4:
 			skip = 13
+			if len(body) > 0 {
+				objectType = body[0]
+			}
 		default:
 			continue
 		}
 		if skip > len(body) {
-			return nil, errInvalidMP4
+			return 0, nil, errInvalidMP4
 		}
-		conf, err := audioConfig(body[skip:], depth+1)
+		inner, conf, err := audioConfig(body[skip:], depth+1)
 		if err != nil {
-			return nil, err
+			return 0, nil, err
 		}
-		if conf != nil {
-			return conf, nil
+		if inner != 0 {
+			objectType = inner
+		}
+		if conf != nil || objectType != 0 {
+			return objectType, conf, nil
 		}
 	}
-	return nil, nil
+	return 0, nil, nil
 }
 
 func normalizeNALs(data []byte, length, minSize int) ([]byte, error) {

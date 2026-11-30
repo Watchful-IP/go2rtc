@@ -23,6 +23,8 @@ type segment struct {
 	key, initKey            encryption
 	// When the segment's first sample was captured, from EXT-X-PROGRAM-DATE-TIME; zero when unknown.
 	programTime time.Time
+	// gapBefore is the duration of the EXT-X-GAP segments a recording skipped just before this one.
+	gapBefore time.Duration
 }
 type playlist struct {
 	segments []segment
@@ -128,7 +130,7 @@ func parsePlaylist(data []byte, base *url.URL) (*playlist, error) {
 			if n := len(p.segments); programTime.IsZero() && n > 0 && p.segments[n-1].discontinuity == disc && !p.segments[n-1].programTime.IsZero() {
 				programTime = p.segments[n-1].programTime.Add(p.segments[n-1].duration)
 			}
-			p.segments = append(p.segments, segment{r, init, seq, disc, duration, gap, key, initKey, programTime})
+			p.segments = append(p.segments, segment{resource: r, init: init, sequence: seq, discontinuity: disc, duration: duration, gap: gap, key: key, initKey: initKey, programTime: programTime})
 			if seq == math.MaxUint64 {
 				return nil, errors.New("hls: media sequence overflow")
 			}
