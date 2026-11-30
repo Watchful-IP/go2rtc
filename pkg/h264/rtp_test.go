@@ -261,3 +261,17 @@ func TestRTPDepay_SkipsNALUStartedBeforeAttach(t *testing.T) {
 
 	require.Len(t, got, 1, "a NAL received in full must be emitted")
 }
+
+// An empty RTP packet inside a fragmented NAL unit is not a fragment, so it
+// must not abort the FU-A (Pion ignored it before the depacketizer tracked FU-A).
+func TestRTPDepayIgnoresEmptyPacketInsideFUA(t *testing.T) {
+	var got [][]byte
+	depay := RTPDepay(&core.Codec{}, func(p *rtp.Packet) { got = append(got, p.Payload) })
+
+	depay(fuA(5, true, false, 10, []byte{0xAA}))
+	depay(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10}})
+	depay(fuA(5, false, true, 11, []byte{0xBB}))
+
+	require.Len(t, got, 1)
+	require.Equal(t, JoinNALU([]byte{0x65, 0xAA, 0xBB}), got[0])
+}

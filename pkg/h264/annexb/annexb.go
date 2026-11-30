@@ -110,14 +110,21 @@ func NormalizeAVCC(b []byte, headerSize int) []byte {
 	return b
 }
 
-// DecodeAVCC converts complete NAL units to Annex B and stops at an invalid unit.
+// DecodeAVCC converts complete NAL units to Annex B, drops empty ones and
+// stops at an invalid unit.
 func DecodeAVCC(b []byte, safeClone bool) []byte {
 	if safeClone {
 		b = bytes.Clone(b)
 	}
 	for i := 0; i < len(b); {
 		size := AVCCNALUSize(b[i:])
-		if size <= 4 {
+		if size == 4 {
+			// Raw H.265 reaches the muxers without NormalizeAVCC, so skip an
+			// empty unit rather than dropping the NAL units after it.
+			b = append(b[:i], b[i+4:]...)
+			continue
+		}
+		if size == 0 {
 			return b[:i]
 		}
 		copy(b[i:], StartCode)

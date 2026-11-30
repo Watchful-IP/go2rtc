@@ -29,6 +29,11 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 
 		data := packet.Payload
 
+		// Pion rejects empty payloads; ignore them without touching FU-A state.
+		if len(data) == 0 {
+			return
+		}
+
 		// FU-A packets have a two-byte header and NAL unit type 28.
 		isFU := len(data) >= 2 && data[0]&0x1F == fuaNALUType
 
