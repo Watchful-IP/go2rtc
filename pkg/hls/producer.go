@@ -68,7 +68,7 @@ func open(req *http.Request, body io.ReadCloser, playback bool) (core.Producer, 
 		rd.Close()
 		return nil, err
 	}
-	samples, err := dem.Demux(data)
+	samples, err := dem.DemuxAt(data, uint64(max(seg.offset, 0)))
 	if err != nil {
 		rd.Close()
 		return nil, err

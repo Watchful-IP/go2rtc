@@ -20,8 +20,6 @@ type track struct {
 	codec                              *core.Codec
 	scale, duration, size, description uint32
 	nalLength                          int
-	// The duration of the track's last sample, for a sample that has none.
-	lastDuration uint32
 	// unsupported names a video sample entry it cannot play.
 	unsupported string
 	// seen is set once the track's first fragment is read, which fixes its shifts.
@@ -30,6 +28,8 @@ type track struct {
 	// ctsShift delays presentation so that no composition offset is negative.
 	timeShift uint64
 	ctsShift  int64
+	// lead is the track's edit list lead-in, added to every sample time.
+	lead uint64
 	// Where the track's last sample ended on the codec clock.
 	nextDecode uint64
 }
@@ -206,6 +206,7 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 	if presentation {
 		ts -= uint64(firstCompositionOffset(bs))
 	}
+	ts += t.lead
 	if !t.seen {
 		// Negative composition offsets (B-frames written with negative_cts_offsets, as CMAF
 		// and ismv do) are lifted to zero, and decode times move that much earlier so
@@ -216,7 +217,7 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 		t.ctsShift = -minCompositionOffset(bs)
 		lift := uint64(t.ctsShift)
 		if ts >= 1<<63 || ts < lift {
-			t.timeShift = lift - ts
+			t.timeShift = -ts
 		} else {
 			t.timeShift = -lift
 		}
@@ -267,17 +268,18 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 				if version == 1 {
 					cts = int64(int32(v))
 				}
-				cts += t.ctsShift
 			}
+			cts += t.ctsShift
 			if r.err != nil {
 				return nil, 0, r.err
 			}
 			if dur == 0 {
-				// ffmpeg's ismv muxer (Nx Witness archive) cannot know how long a stream's
-				// final frame lasts and gives it no duration; it lasts as long as the one before.
-				dur = t.lastDuration
+				// A muxer that cannot know how long a sample lasts writes no duration: ffmpeg's
+				// ismv muxer for a stream's final frame (Nx Witness archive), its
+				// frag_every_frame for an audio frame whose successor starts at the same time.
+				// It lasts one tick, so it neither overlaps what follows nor stretches the end.
+				dur = 1
 			}
-			t.lastDuration = dur
 			if dur == 0 || n == 0 || ts > math.MaxUint64-uint64(dur) {
 				return nil, 0, errors.New("mp4: invalid sample duration or size")
 			}
@@ -331,10 +333,10 @@ func (d *Demuxer) sample(id uint32, t *track, raw []byte, ts uint64, dur uint32,
 	if !ok {
 		return Sample{}, errors.New("mp4: decode time overflow")
 	}
-	// A sample shorter than one tick of the codec clock (Nx Witness writes MP3
-	// frames 100 ns long on a 16 kHz track) still lasts one tick, and the next
-	// sample starts after it; rounding gives back at most that tick.
-	if decode < t.nextDecode && t.nextDecode-decode == 1 {
+	// A sample shorter than one tick of the codec clock (Nx Witness writes MP3 frames
+	// 100 ns long on a 16 kHz track) still lasts one tick, and the samples after it start
+	// after it: up to 10 ms of rounding debt is carried until real time catches up.
+	if decode < t.nextDecode && t.nextDecode-decode <= uint64(t.codec.ClockRate)/100+1 {
 		decode = t.nextDecode
 	}
 	endTime = max(endTime, decode+1)
@@ -378,9 +380,10 @@ func rescaleTime(value uint64, from, to uint32) (uint64, bool) {
 	return whole*uint64(to) + remainder, true
 }
 
-// minCompositionOffset is the most negative composition offset of a traf's first
-// version 1 trun, or zero.
+// minCompositionOffset is the most negative composition offset of a traf's version 1
+// truns, or zero.
 func minCompositionOffset(bs []box) int64 {
+	var low int64
 	for _, b := range bs {
 		if b.name != "trun" {
 			continue
@@ -389,14 +392,13 @@ func minCompositionOffset(bs []box) int64 {
 		flags := r.u32()
 		count := r.u32()
 		if flags>>24 != 1 || flags&0x800 == 0 {
-			return 0
+			continue
 		}
 		for _, f := range []uint32{1, 4} {
 			if flags&f != 0 {
 				r.u32()
 			}
 		}
-		var low int64
 		for i := uint32(0); i < count && r.err == nil; i++ {
 			for _, f := range []uint32{0x100, 0x200, 0x400} {
 				if flags&f != 0 {
@@ -407,9 +409,8 @@ func minCompositionOffset(bs []box) int64 {
 				low = min(low, cts)
 			}
 		}
-		return low
 	}
-	return 0
+	return low
 }
 
 // firstCompositionOffset is the composition offset of a traf's first sample, or zero.

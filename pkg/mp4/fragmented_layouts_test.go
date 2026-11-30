@@ -32,26 +32,33 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 	for _, tc := range []struct {
 		name, source string
 		args         []string
+		// Where tracks start: the source, as ffprobe ignores Smooth Streaming's tfxd; or the
+		// output, when ffmpeg's own rewrite moves them (negative composition offsets
+		// without an edit list).
+		startsInOutput bool
+		// Slack on decode times: ffmpeg's frag_every_frame repeats a DTS, which comes out
+		// moved apart by a tick of the source clock.
+		slack float64
 	}{
-		{"absolute base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov"}},
-		{"separate moof per track", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+separate_moof"}},
-		{"implicit base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+omit_tfhd_offset"}},
-		{"first fragment in moov", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe"}},
-		{"fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof"}},
-		{"fragments not on keyframes", "h264", []string{"-c", "copy", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "250000"}},
-		{"cmaf", "h264", []string{"-c", "copy", "-movflags", "cmaf"}},
-		{"global sidx", "h264", []string{"-c", "copy", "-movflags", frag + "+global_sidx"}},
-		{"negative composition offsets", "h264", []string{"-c", "copy", "-movflags", frag + "+negative_cts_offsets"}},
-		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}},
-		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}},
-		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}},
-		{"audio only", "h264", []string{"-c", "copy", "-vn", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "500000"}},
-		{"smooth streaming", "h265", []string{"-c", "copy", "-f", "ismv"}},
-		{"smooth streaming with B-frames", "h264", []string{"-c", "copy", "-f", "ismv"}},
-		{"smooth streaming with AAC priming", "h264", []string{"-c:v", "copy", "-c:a", "aac", "-f", "ismv"}},
-		{"G.711 A-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-f", "mov", "-movflags", frag}},
-		{"G.711 µ-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_mulaw", "-ar", "8000", "-f", "mov", "-movflags", frag}},
-		{"Opus", "h265", []string{"-c:v", "copy", "-c:a", "libopus", "-movflags", frag}},
+		{"absolute base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov"}, false, 0},
+		{"separate moof per track", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+separate_moof"}, false, 0},
+		{"implicit base offsets", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe+empty_moov+omit_tfhd_offset"}, false, 0},
+		{"first fragment in moov", "h264", []string{"-c", "copy", "-movflags", "frag_keyframe"}, false, 0},
+		{"fragment per frame", "h264", []string{"-c", "copy", "-movflags", "frag_every_frame+empty_moov+default_base_moof"}, false, 0.001},
+		{"fragments not on keyframes", "h264", []string{"-c", "copy", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "250000"}, false, 0},
+		{"cmaf", "h264", []string{"-c", "copy", "-movflags", "cmaf"}, true, 0},
+		{"global sidx", "h264", []string{"-c", "copy", "-movflags", frag + "+global_sidx"}, false, 0},
+		{"negative composition offsets", "h264", []string{"-c", "copy", "-movflags", frag + "+negative_cts_offsets"}, true, 0},
+		{"avc3", "h264", []string{"-c", "copy", "-tag:v", "avc3", "-movflags", frag}, false, 0},
+		{"64-bit decode times", "h264", []string{"-c", "copy", "-output_ts_offset", "1800000000", "-movflags", frag}, false, 0},
+		{"video only", "h265", []string{"-c", "copy", "-an", "-movflags", frag}, false, 0},
+		{"audio only", "h264", []string{"-c", "copy", "-vn", "-movflags", "empty_moov+default_base_moof", "-frag_duration", "500000"}, false, 0},
+		{"smooth streaming", "h265", []string{"-c", "copy", "-f", "ismv"}, false, 0},
+		{"smooth streaming with B-frames", "h264", []string{"-c", "copy", "-f", "ismv"}, false, 0},
+		{"smooth streaming with AAC priming", "h264", []string{"-c:v", "copy", "-c:a", "aac", "-f", "ismv"}, false, 0},
+		{"G.711 A-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_alaw", "-ar", "8000", "-f", "mov", "-movflags", frag}, false, 0},
+		{"G.711 µ-law", "h264", []string{"-c:v", "copy", "-c:a", "pcm_mulaw", "-ar", "8000", "-f", "mov", "-movflags", frag}, false, 0},
+		{"Opus", "h265", []string{"-c:v", "copy", "-c:a", "libopus", "-movflags", frag}, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.mp4")
@@ -59,11 +66,28 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 			if out, err := exec.Command(ffmpeg, append(args, path)...).CombinedOutput(); err != nil {
 				t.Skipf("this ffmpeg cannot write it: %s", out)
 			}
-			// Tracks start where they did in the source: ffprobe ignores Smooth Streaming's
-			// tfxd times and reads negative composition offsets differently.
-			compareWithFFprobe(t, path, "testdata/"+tc.source+".mp4")
+			starts := "testdata/" + tc.source + ".mp4"
+			if tc.startsInOutput {
+				starts = path
+			}
+			compareWithFFprobe(t, path, starts, tc.slack)
 		})
 	}
+	t.Run("two periods with the first fragment in each moov", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "period.mp4")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "testdata/h264.mp4", "-c", "copy", "-movflags", "frag_keyframe", path).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		played := func(data []byte) map[string]int {
+			p := openStream(t, data, true)
+			got := record(t, p)
+			require.ErrorIs(t, p.Start(), io.EOF)
+			return counts(got)
+		}
+		once := played(data)
+		require.Equal(t, map[string]int{core.CodecH264: 2 * once[core.CodecH264], core.CodecAAC: 2 * once[core.CodecAAC]}, played(append(append([]byte{}, data...), data...)))
+	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
 			path := filepath.Join(t.TempDir(), codec+".mp4")
@@ -79,7 +103,7 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 
 // compareWithFFprobe also checks the offset between the tracks' first presentation times
 // against the file starts.
-func compareWithFFprobe(t *testing.T, path, starts string) {
+func compareWithFFprobe(t *testing.T, path, starts string, slack float64) {
 	t.Helper()
 	var oracle struct {
 		Packets []struct {
@@ -152,7 +176,7 @@ func compareWithFFprobe(t *testing.T, path, starts string) {
 		}
 		require.Len(t, have, len(want), s.CodecName)
 		clock := float64(clocks[name])
-		tick := 1.01/clock + 1e-9
+		tick := max(1.01/clock+1e-9, slack)
 		for i := range want {
 			require.Equal(t, want[i].hash, have[i].hash, "%s packet %d payload", s.CodecName, i)
 			require.InDelta(t, float64(want[i].dts-want[0].dts)*timeBase, float64(have[i].decode-have[0].decode)/clock, tick, "%s packet %d decode time", s.CodecName, i)

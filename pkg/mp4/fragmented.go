@@ -38,15 +38,21 @@ const (
 // waits out real time (Nx Witness 6.0 does after 10–20 s).
 type FragmentedProducer struct {
 	core.Connection
-	r     *bufio.Reader
-	body  io.Closer
-	dem   *Demuxer
+	r    *bufio.Reader
+	body io.Closer
+	dem  *Demuxer
+	// ids maps each media's codec to its track; a later compatible moov replaces dem, whose
+	// codecs are not the ones the receivers hold.
+	ids   map[*core.Codec]uint32
 	first Batch
 	// pending is what reading on past the first batch found: a new period, or the end.
 	pending  *fragmentResult
 	playback bool
-	// pos counts the bytes read from the stream, for fragments with absolute data offsets.
+	// pos counts the bytes read from the stream, and origin is where the file it is in
+	// began (its ftyp): absolute data offsets count from there, so streams that are files
+	// back to back still resolve.
 	pos     uint64
+	origin  uint64
 	ctx     context.Context
 	cancel  context.CancelFunc
 	reading sync.WaitGroup
@@ -86,7 +92,7 @@ type readCloser struct {
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented
 // stream's moov is small and has mvex; a progressive file's moov holds its sample tables,
-// so one too large to peek is progressive.
+// so one too large to peek is progressive. styp, sidx, emsg and prft can lead either.
 func sniffFragmented(r *bufio.Reader) bool {
 	for off, count := 0, 0; count < 16; count++ {
 		header, err := r.Peek(off + 16)
@@ -101,7 +107,7 @@ func sniffFragmented(r *bufio.Reader) bool {
 			return false
 		}
 		switch string(header[off+4 : off+8]) {
-		case "moof", "styp", "sidx", "emsg", "prft":
+		case "moof":
 			return true
 		case "mdat":
 			return false
@@ -156,6 +162,10 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 			if err != nil {
 				return nil, err
 			}
+			p.ids = make(map[*core.Codec]uint32, len(medias))
+			for _, media := range medias {
+				p.ids[media.Codecs[0]] = p.dem.GetTrackID(media.Codecs[0])
+			}
 			if hasMovieSamples(data) {
 				if p.first, err = p.movieBatch(data); err != nil {
 					return nil, err
@@ -176,6 +186,9 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 		case "moof":
 			return nil, errors.New("mp4: fragment before initialization")
 		default:
+			if name == "ftyp" {
+				p.origin = p.pos
+			}
 			if err = p.skip(size); err != nil {
 				return nil, err
 			}
@@ -189,22 +202,25 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 // track starts before video that is held back for B-frames.
 func (p *FragmentedProducer) gather(tracks int) {
 	start := earliest(p.first.Samples)
-	for {
-		ids := make(map[uint32]bool)
-		for _, s := range p.first.Samples {
-			ids[s.TrackID] = true
-		}
-		if len(ids) >= tracks {
-			return
-		}
+	ids := make(map[uint32]bool)
+	size := 0
+	for _, s := range p.first.Samples {
+		ids[s.TrackID] = true
+		size += len(s.Packet.Payload)
+	}
+	// A track that sends nothing (audio declared but muted) holds a stream back by at most
+	// a second of media, eight fragments or 16 MB, whichever comes first.
+	for fragments := 0; len(ids) < tracks && fragments < 8 && size < 16<<20; fragments++ {
 		batch, err := p.next()
 		if err != nil || batch.Discontinuity {
 			p.pending = &fragmentResult{batch, err}
 			return
 		}
 		p.first.Samples = append(p.first.Samples, batch.Samples...)
-		// A track that sends nothing (audio declared but muted) holds a stream back by at
-		// most a second.
+		for _, s := range batch.Samples {
+			ids[s.TrackID] = true
+			size += len(s.Packet.Payload)
+		}
 		if earliest(batch.Samples)-start >= time.Second {
 			return
 		}
@@ -234,7 +250,7 @@ func (p *FragmentedProducer) movieBatch(moov []byte) (Batch, error) {
 			if err != nil {
 				return Batch{}, err
 			}
-			samples, err := p.dem.movieSamples(moov, data, pos)
+			samples, err := p.dem.movieSamples(moov, data, pos-p.origin)
 			return Batch{Samples: samples}, err
 		case "moof", "moov":
 			// Its data is not where a stream can reach it; start at the first fragment.
@@ -270,13 +286,23 @@ func (p *FragmentedProducer) next() (Batch, error) {
 			}
 			p.dem = next
 			discontinuity = true
+			if hasMovieSamples(data) {
+				batch, err := p.movieBatch(data)
+				if err != nil {
+					return Batch{}, err
+				}
+				if len(batch.Samples) > 0 {
+					batch.Discontinuity = true
+					return batch, nil
+				}
+			}
 		case "moof":
 			start := p.pos
 			data, err := p.fragment(size)
 			if err != nil {
 				return Batch{}, err
 			}
-			samples, err := p.dem.DemuxAt(data, start)
+			samples, err := p.dem.DemuxAt(data, start-p.origin)
 			if errors.Is(err, errNoSupportedSamples) {
 				// A fragment of a track it cannot play, such as an unsupported audio codec.
 				continue
@@ -286,6 +312,9 @@ func (p *FragmentedProducer) next() (Batch, error) {
 			}
 			return Batch{Samples: samples, Discontinuity: discontinuity}, nil
 		default:
+			if name == "ftyp" {
+				p.origin = p.pos
+			}
 			if err = p.skip(size); err != nil {
 				return Batch{}, err
 			}
@@ -406,7 +435,7 @@ func (p *FragmentedProducer) IsFinite() bool { return p.playback }
 func (p *FragmentedProducer) Start() error {
 	receivers := make(map[uint32]*core.Receiver)
 	for _, r := range p.Receivers {
-		receivers[p.dem.GetTrackID(r.Codec)] = r
+		receivers[p.ids[r.Codec]] = r
 	}
 	timeline := NewTimeline(p.dem, p.ID)
 	timeline.Pace = !p.playback

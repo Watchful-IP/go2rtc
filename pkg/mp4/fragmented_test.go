@@ -324,12 +324,12 @@ func TestPIFFFragmentTimes(t *testing.T) {
 	require.Equal(t, uint64(5000), samples[0].DecodeTime)
 	require.Equal(t, uint64(5100), samples[1].DecodeTime)
 	// A stream's final frame, which ffmpeg's ismv muxer leaves without a duration, lasts
-	// as long as the frame before it.
+	// one tick.
 	samples, err = d.Demux(fragment(atom("trun", words(0x201, 1, 0, 2)), atom("uuid", tfxd(5300))))
 	require.NoError(t, err)
 	require.Len(t, samples, 1)
 	require.Equal(t, uint64(5300), samples[0].DecodeTime)
-	require.Equal(t, uint32(200), samples[0].Duration)
+	require.Equal(t, uint32(1), samples[0].Duration)
 	// tfdt wins when both are present.
 	samples, err = d.Demux(fragment(atom("trun", words(0x301, 1, 0, 100, 2)), atom("uuid", tfxd(1)), atom("tfdt", words(0, 7000))))
 	require.NoError(t, err)
@@ -358,13 +358,14 @@ func FuzzFragmentedStream(f *testing.F) {
 func TestSampleShorterThanAClockTick(t *testing.T) {
 	// Nx Witness live: an MP3 frame lasting 100 ns on a 16 kHz track.
 	d := &Demuxer{tracks: map[uint32]*track{1: {codec: &core.Codec{Name: core.CodecMP3, ClockRate: 16000, Channels: 1}, scale: 10_000_000, description: 1}}}
-	trun := atom("trun", words(0x301, 3, 0, 360000, 1, 1, 1, 360000, 1))
+	// Four consecutive 100 ns frames carry their rounding debt rather than step back.
+	trun := atom("trun", words(0x301, 6, 0, 360000, 1, 1, 1, 1, 1, 1, 1, 1, 1, 360000, 1))
 	moof := atom("moof", atom("traf", atom("tfhd", words(0, 1)), atom("tfdt", words(0, 49249390)), trun))
 	at := bytes.Index(moof, []byte("trun")) + 12
 	binary.BigEndian.PutUint32(moof[at:], uint32(len(moof)+8))
-	samples, err := d.Demux(append(moof, atom("mdat", []byte{1, 2, 3})...))
+	samples, err := d.Demux(append(moof, atom("mdat", []byte{1, 2, 3, 4, 5, 6})...))
 	require.NoError(t, err)
-	require.Len(t, samples, 3)
+	require.Len(t, samples, 6)
 	var end uint64
 	for i, s := range samples {
 		timing, _ := core.GetSampleTiming(s.Packet)
@@ -416,11 +417,26 @@ func TestProbeRefusesUnsupportedVideoAndReadsG711AndOpus(t *testing.T) {
 	for entry, want := range map[string]*core.Codec{
 		"alaw": {Name: core.CodecPCMA, ClockRate: 16000, Channels: 1},
 		"ulaw": {Name: core.CodecPCMU, ClockRate: 16000, Channels: 1},
-		"Opus": {Name: core.CodecOpus, ClockRate: 48000, Channels: 2},
 	} {
 		medias, err := (&Demuxer{}).Probe(bytes.Replace(init, []byte("mp4a"), []byte(entry), 1))
 		require.NoError(t, err, entry)
 		require.Equal(t, want, medias[1].Codecs[0], entry)
+	}
+	// Opus: the esds becomes a dOps (version, channels, pre-skip, rate, gain, mapping family).
+	opus := func(channels, family byte) []byte {
+		b := bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)
+		at := bytes.Index(b, []byte("esds"))
+		copy(b[at:], "dOps")
+		copy(b[at+4:], []byte{0, channels, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, family})
+		return b
+	}
+	medias, err := (&Demuxer{}).Probe(opus(2, 0))
+	require.NoError(t, err)
+	require.Equal(t, &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}, medias[1].Codecs[0])
+	for _, b := range [][]byte{opus(6, 1), bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)} {
+		medias, err = (&Demuxer{}).Probe(b)
+		require.NoError(t, err)
+		require.Len(t, medias, 1, "surround Opus, or Opus without dOps, drops the track rather than pass as stereo")
 	}
 }
 
@@ -456,4 +472,121 @@ func TestFragmentedStreamArrivingAByteAtATime(t *testing.T) {
 	got := record(t, p)
 	require.ErrorIs(t, p.Start(), io.EOF)
 	require.Equal(t, demuxed(t, data), counts(got))
+}
+
+// withAudioLeadIn gives the h264 fixture's audio track an edit list that holds it back.
+func withAudioLeadIn(t *testing.T, init []byte, seconds uint32) []byte {
+	t.Helper()
+	bs, err := boxes(init, 0, len(init))
+	require.NoError(t, err)
+	var out []byte
+	for _, b := range bs {
+		if b.name != "moov" {
+			out = append(out, init[b.start:b.end]...)
+			continue
+		}
+		cs, err := children(init, b)
+		require.NoError(t, err)
+		var scale uint32
+		var parts [][]byte
+		for _, c := range cs {
+			if c.name == "mvhd" {
+				scale, err = timedField(c.data)
+				require.NoError(t, err)
+			}
+		}
+		for _, c := range cs {
+			box := init[c.start:c.end]
+			if c.name == "trak" && bytes.Contains(box, []byte("soun")) {
+				tc, err := children(init, c)
+				require.NoError(t, err)
+				var kids [][]byte
+				for _, k := range tc {
+					kids = append(kids, init[k.start:k.end])
+				}
+				// One empty edit, then the media from its start.
+				elst := atom("elst", words(0, 2, seconds*scale, 0xffffffff, 1<<16, 0, 0, 1<<16))
+				box = atom("trak", append(kids, atom("edts", elst))...)
+			}
+			parts = append(parts, box)
+		}
+		out = append(out, atom("moov", parts...)...)
+	}
+	return out
+}
+
+func TestEditListLeadInHoldsATrackBack(t *testing.T) {
+	init, fragments := fragmentedParts(t, "h264")
+	p := openStream(t, append(withAudioLeadIn(t, init, 1), bytes.Join(fragments, nil)...), true)
+	got := record(t, p)
+	require.ErrorIs(t, p.Start(), io.EOF)
+	video := float64(got[core.CodecH264][0].DecodeTime) / 90000
+	audio := float64(got[core.CodecAAC][0].DecodeTime) / 48000
+	require.InDelta(t, 1.0, audio-video, 0.001, "audio starts a second after video, as its edit list says")
+}
+
+func TestOpeningFragmentsAreBounded(t *testing.T) {
+	// Audio declared but never sent, and video whose times don't advance: opening still
+	// stops after a few fragments instead of holding the whole stream.
+	init, fragments := fragmentedParts(t, "piff")
+	var data [][]byte
+	data = append(data, init)
+	for i := 0; i < 40; i++ {
+		data = append(data, fragments[0])
+	}
+	p := openStream(t, bytes.Join(data, nil), true)
+	require.LessOrEqual(t, len(p.first.Samples), 9*10)
+}
+
+func TestANewMoovWhileOpeningKeepsTheTracks(t *testing.T) {
+	init, fragments := fragmentedParts(t, "piff")
+	p := openStream(t, bytes.Join([][]byte{init, fragments[0], init, fragments[1], fragments[2], fragments[3]}, nil), true)
+	got := record(t, p)
+	require.ErrorIs(t, p.Start(), io.EOF)
+	require.NotEmpty(t, got[core.CodecH265])
+	require.NotEmpty(t, got[core.CodecMP3], "a compatible moov must not leave the receivers on the old demuxer's codecs")
+}
+
+func TestALeadingSidxDecidesNothing(t *testing.T) {
+	sniff := func(data []byte) bool { return sniffFragmented(bufio.NewReaderSize(bytes.NewReader(data), 1<<20)) }
+	sidx := atom("sidx", make([]byte, 24))
+	require.False(t, sniff(append(sidx, fixture(t, "progressive")...)), "a progressive file may carry a sidx")
+	require.True(t, sniff(append(sidx, fixture(t, "h264")...)))
+	_, fragments := fragmentedParts(t, "h264")
+	require.True(t, sniff(append(append(atom("styp", []byte("msdh")), sidx...), fragments[0]...)), "a DASH media segment")
+}
+
+func TestNegativeCompositionOffsetsAcrossRuns(t *testing.T) {
+	traf := func(tfdt uint32, runs ...[]byte) []byte {
+		parts := [][]byte{atom("tfhd", words(0x020000, 1)), atom("tfdt", words(0, tfdt))}
+		parts = append(parts, runs...)
+		moof := atom("moof", atom("traf", parts...))
+		return append(moof, atom("mdat", make([]byte, 8))...)
+	}
+	// Data offsets point into the mdat after the moof; samples are 2 bytes (trex default).
+	fix := func(b []byte) []byte {
+		moofSize := binary.BigEndian.Uint32(b)
+		offset := moofSize + 8
+		for at := 0; ; {
+			i := bytes.Index(b[at:], []byte("trun"))
+			if i < 0 || at+i > int(moofSize) {
+				return b
+			}
+			at += i
+			count := binary.BigEndian.Uint32(b[at+8:])
+			binary.BigEndian.PutUint32(b[at+12:], offset)
+			offset += 2 * count
+			at += 4
+		}
+	}
+	timing := func(s Sample) core.SampleTiming { v, _ := core.GetSampleTiming(s.Packet); return v }
+	// A first DTS of 20 under a lift of 100 starts at zero; a run with no offsets is lifted
+	// too; and the most negative offset may sit in the second run.
+	d := testDemuxer()
+	samples, err := d.Demux(fix(traf(20, atom("trun", words(1<<24|0x001, 1, 0)), atom("trun", words(1<<24|0x801, 1, 0, uint32(0xffffff9c)))))) // -100
+	require.NoError(t, err)
+	require.Len(t, samples, 2)
+	require.Zero(t, timing(samples[0]).DecodeTime, "clamped to zero, not to the lift")
+	require.Equal(t, uint32(100), timing(samples[0]).CompositionOffset, "a run without offsets is lifted too")
+	require.Zero(t, timing(samples[1]).CompositionOffset)
 }

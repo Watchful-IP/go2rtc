@@ -36,13 +36,12 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		}
 		for _, s := range samples {
 			at := s.offset - int64(pos)
-			sample, err := d.sample(trak.Tkhd.TrackID, t, mdat[at:at+int64(s.size)], s.timing.DecodeTime, s.timing.Duration, int64(s.timing.CompositionOffset))
+			sample, err := d.sample(trak.Tkhd.TrackID, t, mdat[at:at+int64(s.size)], s.timing.DecodeTime+t.lead, s.timing.Duration, int64(s.timing.CompositionOffset))
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, sample)
 		}
-		t.lastDuration = samples[len(samples)-1].timing.Duration
 		t.seen = true
 	}
 	return out, nil

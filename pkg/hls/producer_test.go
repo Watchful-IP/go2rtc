@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -372,4 +374,57 @@ func TestPlaybackKeepsADeclaredGapAcrossADiscontinuity(t *testing.T) {
 			require.ErrorContains(t, live.Start(), "segment gap", "live is unchanged")
 		})
 	}
+}
+
+func TestByteRangesOfASingleFileWithAbsoluteOffsets(t *testing.T) {
+	// One file, fragments addressed by byte range, written by ffmpeg without
+	// default_base_moof: each tfhd base is an offset into the whole file.
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	path := filepath.Join(t.TempDir(), "all.mp4")
+	out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "../mp4/testdata/h264.mp4", "-c", "copy", "-movflags", "frag_keyframe+empty_moov", path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+	var moofs []int
+	for p := 0; p+8 <= len(data); p += int(binary.BigEndian.Uint32(data[p:])) {
+		switch string(data[p+4 : p+8]) {
+		case "moov":
+			playlist += fmt.Sprintf("#EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"%d@0\"\n", p+int(binary.BigEndian.Uint32(data[p:])))
+		case "moof":
+			moofs = append(moofs, p)
+		case "mfra":
+			moofs = append(moofs, p)
+		}
+	}
+	if string(data[moofs[len(moofs)-1]+4:moofs[len(moofs)-1]+8]) != "mfra" {
+		moofs = append(moofs, len(data))
+	}
+	for i := 0; i+1 < len(moofs); i++ {
+		playlist += fmt.Sprintf("#EXTINF:0.1,\n#EXT-X-BYTERANGE:%d@%d\nall.mp4\n", moofs[i+1]-moofs[i], moofs[i])
+	}
+	playlist += "#EXT-X-ENDLIST\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/all.mp4" {
+			http.ServeContent(w, r, "all.mp4", time.Time{}, bytes.NewReader(data))
+			return
+		}
+		io.WriteString(w, playlist)
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL + "/index.m3u8")
+	require.NoError(t, err)
+	p, err := OpenPlayback(res)
+	require.NoError(t, err, "the first segment's absolute offsets too")
+	defer p.Stop()
+	media := p.GetMedias()[0]
+	r, err := p.GetTrack(media, media.Codecs[0])
+	require.NoError(t, err)
+	count := 0
+	r.Input = func(*core.Packet) { count++ }
+	require.ErrorIs(t, p.Start(), io.EOF)
+	require.Equal(t, 11, count)
 }
