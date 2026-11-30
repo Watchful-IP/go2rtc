@@ -98,6 +98,10 @@ type readCloser struct {
 	io.Closer
 }
 
+// openTimeout: a stream that sends nothing playable for this long after it is asked fails
+// to open.
+var openTimeout = 30 * time.Second
+
 // sniffWait bounds how long a file that can be read by byte range waits on its full GET
 // before being read that way, as it was before fragmented streams were sniffed.
 var sniffWait = 5 * time.Second
@@ -213,7 +217,13 @@ func sniffBoxes(r *bufio.Reader) (fragmented, decided bool) {
 func OpenFragmented(r *bufio.Reader, body io.Closer, playback bool) (*FragmentedProducer, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &FragmentedProducer{r: r, body: body, playback: playback, ctx: ctx, cancel: cancel}
+	// A source that keeps sending but never anything playable must not hold the stream's
+	// opening forever.
+	deadline := time.AfterFunc(openTimeout, func() { _ = body.Close() })
 	medias, err := p.open()
+	if !deadline.Stop() && err == nil {
+		err = errors.New("mp4: no playable fragment in time")
+	}
 	if err != nil {
 		p.close()
 		return nil, err
@@ -241,6 +251,11 @@ func (p *FragmentedProducer) open() ([]*core.Media, error) {
 			medias, err := p.dem.Probe(data)
 			if err != nil {
 				return nil, err
+			}
+			// A video codec it cannot play fails the stream rather than leave it audio
+			// only, so the caller can fall back to ffmpeg (MPEG-4 Part 2, MJPEG).
+			if name := unsupportedVideo(p.dem.tracks); name != "" {
+				return nil, fmt.Errorf("mp4: unsupported video codec %q requires ffmpeg", name)
 			}
 			p.clocks = p.dem.clocks()
 			p.ids = make(map[*core.Codec]uint32, len(medias))
@@ -417,7 +432,7 @@ func (p *FragmentedProducer) next() (Batch, error) {
 			samples, err := p.dem.DemuxAt(data, start-p.origin)
 			// A moof may spread its samples over several mdats (a track in each), with
 			// other boxes between them.
-			for errors.Is(err, errSampleOutsideMdat) {
+			for extra := 0; errors.Is(err, errSampleOutsideMdat) && extra < 8; extra++ {
 				name, size, headerErr := p.header()
 				if headerErr != nil || name == "moof" || name == "moov" || uint64(len(data))+size > maxFragment {
 					break
@@ -595,8 +610,44 @@ func (p *FragmentedProducer) Start() error {
 		batch = result.batch
 		if batch.Discontinuity {
 			pending = p.gather(&batch)
+		} else if !p.playback && p.tracks > 1 {
+			pending = p.overlap(&batch)
 		}
 	}
+}
+
+// overlap merges into a live batch the fragments after it that start before it ends: a
+// stream with a track per moof (Smooth Streaming, Nx Witness) would otherwise pace a whole
+// video fragment before releasing the audio beside it. It waits a quarter second at most
+// for each, so a silent track holds nothing back, and returns what did not belong.
+func (p *FragmentedProducer) overlap(b *Batch) *fragmentResult {
+	for i := 0; i < 4; i++ {
+		wait := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-wait.C:
+			return nil
+		case <-p.ctx.Done():
+			wait.Stop()
+			return nil
+		case result := <-p.batches:
+			wait.Stop()
+			if result.err != nil || result.batch.Discontinuity || earliest(result.batch.Samples) >= latest(b.Samples) {
+				return &result
+			}
+			b.Samples = append(b.Samples, result.batch.Samples...)
+		}
+	}
+	return nil
+}
+
+// latest is when the last of samples ends.
+func latest(samples []Sample) time.Duration {
+	var end time.Duration
+	for _, s := range samples {
+		at := s.DecodeTime + uint64(s.Duration)
+		end = max(end, time.Duration(at/uint64(s.TimeScale))*time.Second+time.Duration(at%uint64(s.TimeScale))*time.Second/time.Duration(s.TimeScale))
+	}
+	return end
 }
 
 type fragmentResult struct {

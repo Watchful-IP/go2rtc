@@ -85,20 +85,10 @@ func (d *Demuxer) Probe(init []byte) ([]*core.Media, error) {
 			return nil, r.err
 		}
 	}
-	// A video codec it cannot play fails the stream rather than leave it audio only, so the
-	// caller can fall back to ffmpeg (MPEG-4 Part 2, MJPEG).
-	var playable bool
-	var unsupported string
-	for _, t := range tracks {
-		playable = playable || t.codec != nil && t.codec.Kind() == core.KindVideo
-		if t.unsupported != "" {
-			unsupported = t.unsupported
-		}
-	}
-	if unsupported != "" && !playable {
-		return nil, fmt.Errorf("mp4: unsupported video codec %q requires ffmpeg", unsupported)
-	}
 	if len(medias) == 0 {
+		if name := unsupportedVideo(tracks); name != "" {
+			return nil, fmt.Errorf("mp4: unsupported video codec %q requires ffmpeg", name)
+		}
 		return nil, errors.New("mp4: no supported tracks")
 	}
 	d.tracks = tracks
@@ -497,4 +487,19 @@ func simpleOpus(data []byte, entry box) bool {
 		}
 	}
 	return false
+}
+
+// unsupportedVideo names a video codec of the movie it cannot play when no video track can
+// be played, or is empty.
+func unsupportedVideo(tracks map[uint32]*track) string {
+	var unsupported string
+	for _, t := range tracks {
+		if t.codec != nil && t.codec.Kind() == core.KindVideo {
+			return ""
+		}
+		if t.unsupported != "" {
+			unsupported = t.unsupported
+		}
+	}
+	return unsupported
 }

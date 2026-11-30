@@ -418,9 +418,18 @@ func TestNegativeFragmentTimeStartsAtZero(t *testing.T) {
 }
 
 func TestProbeRefusesUnsupportedVideoAndReadsG711AndOpus(t *testing.T) {
-	init, _ := fragmentedParts(t, "piff")
-	_, err := (&Demuxer{}).Probe(bytes.Replace(init, []byte("hev1"), []byte("mp4v"), 1))
-	require.ErrorContains(t, err, `unsupported video codec "mp4v" requires ffmpeg`, "audio only would hide that the video needs ffmpeg")
+	init, fragments := fragmentedParts(t, "piff")
+	mp4v := bytes.Replace(init, []byte("hev1"), []byte("mp4v"), 1)
+	// The stream reader refuses it: audio only would hide that the video needs ffmpeg.
+	_, err := OpenResponse(stream(t, append(mp4v, bytes.Join(fragments, nil)...)), true)
+	require.ErrorContains(t, err, `unsupported video codec "mp4v" requires ffmpeg`)
+	// Probe itself still offers the audio, as HLS and progressive files always had it.
+	medias, err := (&Demuxer{}).Probe(mp4v)
+	require.NoError(t, err)
+	require.Len(t, medias, 1)
+	// With no other track there is nothing to offer, and the error says why.
+	_, err = (&Demuxer{}).Probe(bytes.Replace(mp4v, []byte("mp4a"), []byte("fLaC"), 1))
+	require.ErrorContains(t, err, "requires ffmpeg")
 	for entry, want := range map[string]*core.Codec{
 		"alaw": {Name: core.CodecPCMA, ClockRate: 16000, Channels: 1},
 		"ulaw": {Name: core.CodecPCMU, ClockRate: 16000, Channels: 1},
@@ -437,7 +446,7 @@ func TestProbeRefusesUnsupportedVideoAndReadsG711AndOpus(t *testing.T) {
 		copy(b[at+4:], []byte{0, channels, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, family})
 		return b
 	}
-	medias, err := (&Demuxer{}).Probe(opus(2, 0))
+	medias, err = (&Demuxer{}).Probe(opus(2, 0))
 	require.NoError(t, err)
 	require.Equal(t, &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}, medias[1].Codecs[0])
 	for _, b := range [][]byte{opus(6, 1), bytes.Replace(init, []byte("mp4a"), []byte("Opus"), 1)} {
@@ -804,4 +813,80 @@ func spreadOverTwoMdats(t *testing.T, between []byte) {
 	got := record(t, p)
 	require.ErrorIs(t, p.Start(), io.EOF)
 	require.Equal(t, demuxed(t, fixture(t, "h264")), counts(got))
+}
+
+func TestOpeningASourceThatSendsNothingPlayableTimesOut(t *testing.T) {
+	defer func(d time.Duration) { openTimeout = d }(openTimeout)
+	openTimeout = 300 * time.Millisecond
+	// Audio it cannot play, and no video fragments: data keeps arriving, none of it playable.
+	init, fragments := fragmentedParts(t, "piff")
+	init = bytes.Replace(init, []byte("mp4a"), []byte("fLaC"), 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(init)
+		for r.Context().Err() == nil {
+			_, _ = w.Write(fragments[1]) // an audio fragment
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	opened := make(chan error, 1)
+	go func() { _, err := OpenResponse(res, false); opened <- err }()
+	select {
+	case err := <-opened:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		_ = res.Body.Close()
+		t.Fatal("opening waited on a source that sends nothing playable")
+	}
+}
+
+func TestMdatRetriesAreBounded(t *testing.T) {
+	// A sample that never resolves, followed by boxes that are not its data.
+	init, fragments := fragmentedParts(t, "h264")
+	bs, err := boxes(fragments[0], 0, len(fragments[0]))
+	require.NoError(t, err)
+	moof := fragments[0][bs[0].start:bs[0].end]
+	mdat := atom("mdat", fragments[0][bs[1].payload:bs[1].end-1]) // one byte short
+	data := append(append(append([]byte{}, init...), moof...), mdat...)
+	for i := 0; i < 50; i++ {
+		data = append(data, atom("free", make([]byte, 8))...)
+	}
+	_, err = OpenResponse(stream(t, data), true)
+	require.ErrorContains(t, err, "sample outside mdat")
+}
+
+func TestLiveTrackPerFragmentPlaysTogether(t *testing.T) {
+	// Smooth Streaming live: a second of video, then the audio beside it. Audio after the
+	// opening second must not wait for the whole video fragment to be paced out.
+	p := openStream(t, fixture(t, "piff"), false)
+	type arrival struct {
+		at  time.Duration
+		pts float64
+	}
+	var start time.Time
+	got := map[string][]arrival{}
+	for _, media := range p.Medias {
+		codec := media.Codecs[0]
+		r, err := p.GetTrack(media, codec)
+		require.NoError(t, err)
+		r.Input = func(packet *core.Packet) {
+			if start.IsZero() {
+				start = time.Now()
+			}
+			timing, _ := core.GetSampleTiming(packet)
+			got[codec.Name] = append(got[codec.Name], arrival{time.Since(start), float64(timing.DecodeTime) / float64(codec.ClockRate)})
+		}
+	}
+	require.ErrorIs(t, p.Start(), io.EOF)
+	var late time.Duration
+	for _, a := range got[core.CodecMP3] {
+		if a.pts > 1.1 {
+			late = max(late, a.at-time.Duration(a.pts*float64(time.Second)))
+		}
+	}
+	require.NotEmpty(t, got[core.CodecMP3])
+	require.Less(t, late, 300*time.Millisecond, "audio arrives with its video, not a fragment later")
 }
