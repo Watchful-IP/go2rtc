@@ -1,19 +1,23 @@
 package rtsp
 
 import (
+	"bufio"
 	"net"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/tcp"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTimeout(t *testing.T) {
-	Timeout = time.Millisecond
+	setTimeout(t, time.Millisecond)
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)
+	// Held open until the end: a collected listener resets the connection instead.
+	defer ln.Close()
 
 	client := NewClient("rtsp://" + ln.Addr().String() + "/stream")
 	client.Backchannel = true
@@ -25,25 +29,41 @@ func TestTimeout(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }
 
+// setTimeout sets the package Timeout for one test, restoring it after.
+func setTimeout(t *testing.T, d time.Duration) {
+	old := Timeout
+	Timeout = d
+	t.Cleanup(func() { Timeout = old })
+}
+
 func TestMissedControl(t *testing.T) {
-	Timeout = time.Millisecond
+	// Long enough for a loaded machine: this test is about the missing control attribute.
+	setTimeout(t, time.Second)
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)
 
+	// The server ends when the client hangs up (or never connects), and the test waits for
+	// it: a goroutine must not report into a test that has already returned.
+	served := make(chan struct{})
+	defer func() { _ = ln.Close(); <-served }()
 	go func() {
+		defer close(served)
 		conn, err := ln.Accept()
-		require.Nil(t, err)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
 
-		b := make([]byte, 8192)
+		rd := bufio.NewReader(conn)
 		for {
-			n, err := conn.Read(b)
-			require.Nil(t, err)
+			req, err := tcp.ReadRequest(rd)
+			if err != nil {
+				return
+			}
 
-			req := string(b[:n])
-
-			switch req[:4] {
-			case "DESC":
+			switch req.Method {
+			case "DESCRIBE":
 				_, _ = conn.Write([]byte(`RTSP/1.0 200 OK
 Cseq: 1
 Content-Length: 495
@@ -65,7 +85,7 @@ a=rtpmap:98 H264/90000
 a=fmtp:98 packetization-mode=1; sprop-parameter-sets=Z2QAKaw0yAeAIn5cBagICAoAAAfQAAE4gdDAAjhAACOEF3lxoYAEcIAARwgu8uFA,aO48MAA=; profile-level-id=640029
 `))
 
-			case "SETU":
+			case "SETUP":
 				_, _ = conn.Write([]byte(`RTSP/1.0 200 OK
 Transport: RTP/AVP/TCP;unicast;interleaved=4-5
 Cseq: 3
@@ -73,8 +93,11 @@ Session: 1
 
 `))
 
+			case "TEARDOWN": // the client closing
+				return
+
 			default:
-				t.Fail()
+				t.Errorf("unexpected request: %s", req.Method)
 			}
 		}
 	}()
@@ -84,6 +107,7 @@ Session: 1
 
 	err = client.Dial()
 	require.Nil(t, err)
+	defer client.Close()
 
 	err = client.Describe()
 	require.Nil(t, err)
@@ -95,7 +119,7 @@ Session: 1
 }
 
 func TestWrongResponseKeepsStatus(t *testing.T) {
-	Timeout = time.Second
+	setTimeout(t, time.Second)
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)

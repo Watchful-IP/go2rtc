@@ -28,6 +28,15 @@ func (s *Stream) Play(urlOrProd any) error {
 		src = urlOrProd.(core.Producer)
 	}
 
+	// Watchful: src is Play's to stop until a consumer takes it. A source that opened (or
+	// was handed in) but matched no consumer would otherwise keep its connection open.
+	var playing bool
+	defer func() {
+		if !playing && src != nil {
+			_ = src.Stop()
+		}
+	}()
+
 	for _, producer := range s.producers {
 		if producer.conn == nil {
 			continue
@@ -39,16 +48,18 @@ func (s *Stream) Play(urlOrProd any) error {
 		}
 
 		if src == nil {
-			var err error
-			if src, err = GetProducer(source); err != nil {
+			prod, err := GetProducer(source)
+			if err != nil {
 				return err
 			}
+			src = prod
 		}
 
 		if !matchMedia(src, cons) {
 			continue
 		}
 
+		playing = true
 		s.AddInternalProducer(src)
 
 		go func() {
@@ -75,9 +86,12 @@ func (s *Stream) Play(urlOrProd any) error {
 
 		// start new producer
 		if src == nil {
-			if src, err = GetProducer(source); err != nil {
+			prod, err := GetProducer(source)
+			if err != nil {
+				_ = dst.Stop()
 				return err
 			}
+			src = prod
 		}
 
 		if !matchMedia(src, cons) {
@@ -85,6 +99,7 @@ func (s *Stream) Play(urlOrProd any) error {
 			continue
 		}
 
+		playing = true
 		s.AddInternalProducer(src)
 		s.AddInternalConsumer(cons)
 

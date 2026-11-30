@@ -499,3 +499,62 @@ func TestInitRefreshedUnderANewURLKeepsTheTimeline(t *testing.T) {
 	require.ErrorIs(t, p.Start(), io.EOF)
 	require.Equal(t, 11, frames)
 }
+
+func TestATrackAskedForAfterStartGetsPackets(t *testing.T) {
+	init, segment := mp4Fixture(t, "h264")
+	reading, attached := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/init":
+			w.Write(init)
+		case "/first":
+			w.Write(segment)
+		case "/second":
+			// Start is running: the next segment is being prefetched. It is held until the
+			// viewer has joined, so all of it plays to the new track.
+			close(reading)
+			select {
+			case <-attached:
+			case <-r.Context().Done():
+				return
+			}
+			w.Write(segment)
+		default:
+			io.WriteString(w, "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:1.1,\nfirst\n#EXT-X-DISCONTINUITY\n#EXTINF:1.1,\nsecond\n#EXT-X-ENDLIST")
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL + "/index")
+	require.NoError(t, err)
+	p, err := OpenResponse(res)
+	require.NoError(t, err)
+	defer p.Stop()
+	done := make(chan error, 1)
+	go func() { done <- p.Start() }()
+	select {
+	case <-reading:
+	case <-time.After(time.Second):
+		t.Fatal("Start did not read on")
+	}
+
+	// A viewer joins the running stream.
+	media := p.GetMedias()[0]
+	r, err := p.GetTrack(media, media.Codecs[0])
+	require.NoError(t, err)
+	var count atomic.Int32
+	s := core.NewSender(media, media.Codecs[0])
+	s.Handler = func(*core.Packet) { count.Add(1) }
+	s.HandleRTP(r)
+	defer s.Close()
+	close(attached)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream did not end")
+	}
+	// Drain what the sender has queued before counting.
+	s.Close()
+	s.Wait()
+	require.Greater(t, count.Load(), int32(10), "a track asked for after Start gets no packets until a reconnect")
+}
