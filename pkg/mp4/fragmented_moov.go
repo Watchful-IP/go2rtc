@@ -26,6 +26,7 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		header = 16
 	}
 	extent := fileExtent{int64(pos) + header, int64(pos) + int64(len(mdat))}
+	total := 0
 	for _, trak := range movie.Traks {
 		if trak.Tkhd == nil || trak.Mdia == nil || trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil {
 			continue
@@ -38,6 +39,10 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 		samples, err := tableSamples(stbl, []fileExtent{extent}, true)
 		if err != nil {
 			return nil, err
+		}
+		// One budget across every track, as the file reader has.
+		if total += len(samples); total > maxFileSamples {
+			return nil, errors.New("mp4: too many file samples")
 		}
 		// The track starts here: lift negative composition offsets as its first fragment
 		// would have.
@@ -60,6 +65,9 @@ func (d *Demuxer) movieSamples(moov, mdat []byte, pos uint64) (out []Sample, err
 				return nil, err
 			}
 			out = append(out, read...)
+			if len(out) > maxFileSamples {
+				return nil, errors.New("mp4: too many file samples")
+			}
 		}
 		t.seen = true
 	}

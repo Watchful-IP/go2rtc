@@ -163,6 +163,10 @@ func (p *Producer) readSegment() sampleBatch {
 		if !p.dem.Compatible(next) {
 			return sampleBatch{err: errors.New("hls: track configuration changed; reconnect required")}
 		}
+		if !discontinuity {
+			// The same period under a new init URL: its timing goes on where it was.
+			next.Continue(p.dem)
+		}
 		p.dem = next
 	}
 	p.segment = seg

@@ -1122,3 +1122,48 @@ func TestARecordingPlayedDirectlyEndsItsTracks(t *testing.T) {
 		t.Fatal("the track did not end with the recording")
 	}
 }
+
+func TestRangeProbeStaysWithinASmallFile(t *testing.T) {
+	// An origin that refuses ranges past the end of the file, and stalls the full GET.
+	data := fixture(t, "progressive")
+	require.Less(t, len(data), rangeBlock)
+	defer func(wait time.Duration) { sniffWait = wait }(sniffWait)
+	sniffWait = 100 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rng := r.Header.Get("Range"); rng != "" {
+			var from, to int
+			_, _ = fmt.Sscanf(rng, "bytes=%d-%d", &from, &to)
+			if to >= len(data) {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			http.ServeContent(w, r, "clip.mp4", time.Time{}, bytes.NewReader(data))
+			return
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	opened := make(chan error, 1)
+	var p core.Producer
+	go func() { var err error; p, err = OpenResponse(res, false); opened <- err }()
+	select {
+	case err := <-opened:
+		require.NoError(t, err)
+		defer p.Stop()
+		require.IsType(t, &FileProducer{}, p)
+	case <-time.After(5 * time.Second):
+		_ = res.Body.Close()
+		t.Fatal("a range probe past the file's end held the opening")
+	}
+}

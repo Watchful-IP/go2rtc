@@ -306,6 +306,10 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 					return nil, 0, err
 				}
 				out = append(out, samples...)
+				// G.711 splits one sample into many packets; the budget is on packets.
+				if len(out) > 65536 {
+					return nil, 0, errors.New("mp4: too many samples")
+				}
 			}
 			pos = end
 			ts += uint64(dur)
@@ -324,6 +328,9 @@ func (d *Demuxer) samples(id uint32, t *track, raw []byte, ts uint64, dur uint32
 	chunk := 0
 	if t.codec.Name == core.CodecPCMA || t.codec.Name == core.CodecPCMU {
 		chunk = 1024 * max(1, int(t.codec.Channels))
+	}
+	if chunk > 0 && len(raw)/chunk > 65536 {
+		return nil, errors.New("mp4: too many samples")
 	}
 	if chunk == 0 || len(raw) <= chunk {
 		sample, err := d.sample(id, t, raw, ts, dur, cts)
@@ -395,6 +402,17 @@ func (d *Demuxer) sample(id uint32, t *track, raw []byte, ts uint64, dur uint32,
 // Divide before multiplying so long-running streams retain integer precision.
 func scaleTimestamp(ts uint64, clock, scale uint32) uint32 {
 	return uint32(ts/uint64(scale))*clock + uint32(ts%uint64(scale)*uint64(clock)/uint64(scale))
+}
+
+// Continue takes over the tracks' timing state from the demuxer this one replaces within
+// a period (an HLS init refreshed under a new URL), so lifted composition offsets, start
+// shifts and rounding go on as they were instead of starting over.
+func (d *Demuxer) Continue(from *Demuxer) {
+	for id, t := range d.tracks {
+		if o := from.tracks[id]; o != nil {
+			t.seen, t.timeShift, t.ctsShift, t.nextDecode, t.lastSource = o.seen, o.timeShift, o.ctsShift, o.nextDecode, o.lastSource
+		}
+	}
 }
 
 // Compatible permits refreshed initialization data without mutating receiver codecs.
