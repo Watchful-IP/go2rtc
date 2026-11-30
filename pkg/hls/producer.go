@@ -3,11 +3,8 @@ package hls
 import (
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
-	"sort"
-	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/mp4"
@@ -71,7 +68,7 @@ func open(req *http.Request, body io.ReadCloser, playback bool) (core.Producer, 
 		rd.Close()
 		return nil, err
 	}
-	samples, err := dem.Demux(data)
+	samples, err := dem.DemuxAt(data, uint64(max(seg.offset, 0)))
 	if err != nil {
 		rd.Close()
 		return nil, err
@@ -88,112 +85,45 @@ type Producer struct {
 }
 
 func (p *Producer) Start() error {
-	clocks := make(map[uint32]uint32)
-	for _, media := range p.Medias {
-		codec := media.Codecs[0]
-		clocks[p.dem.GetTrackID(codec)] = codec.ClockRate
-	}
 	receivers := make(map[uint32]*core.Receiver)
 	for _, r := range p.Receivers {
 		receivers[p.dem.GetTrackID(r.Codec)] = r
 	}
-	firstProgram, programTime := p.segment.programTime, p.segment.programTime
+	timeline := mp4.NewTimeline(p.dem, p.ID)
+	timeline.Pace = true
+	timeline.Playback = p.rd.playback
+	timeline.Wait = p.rd.wait
+	timeline.Write = func(trackID uint32, packet *core.Packet) {
+		p.Recv += len(packet.Payload)
+		if r := receivers[trackID]; r != nil {
+			r.WriteRTP(packet)
+		}
+	}
+	batch := mp4.Batch{Samples: p.first, ProgramTime: p.segment.programTime}
+	p.first = nil
 	next := make(chan sampleBatch)
 	finished := make(chan struct{})
 	go func() { defer close(finished); p.readSegments(next) }()
 	defer func() { p.rd.Close(); <-finished }()
-	samples := p.first
-	p.first = nil
-	var epoch time.Duration
-	var start time.Time
-	var periodOffset, timelineEnd time.Duration
-	reset := true
-	lastDecode := make(map[uint32]uint64)
-	origins := make(map[uint32]trackOrigin)
 	for {
-		times := make(map[*core.Packet]time.Duration, len(samples))
-		for _, s := range samples {
-			if last, ok := lastDecode[s.TrackID]; ok && s.DecodeTime < last {
-				return errors.New("hls: decode timeline moved backwards without discontinuity")
-			}
-			lastDecode[s.TrackID] = s.DecodeTime + uint64(s.Duration)
-			seconds := s.DecodeTime / uint64(s.TimeScale)
-			if seconds > uint64(math.MaxInt64/int64(time.Second))-1 {
-				return errors.New("hls: decode time out of range")
-			}
-			times[s.Packet] = time.Duration(seconds)*time.Second + time.Duration(s.DecodeTime%uint64(s.TimeScale))*time.Second/time.Duration(s.TimeScale)
-		}
-		sort.SliceStable(samples, func(i, j int) bool { return times[samples[i].Packet] < times[samples[j].Packet] })
-		if start.IsZero() {
-			start = time.Now()
-		}
-		if reset {
-			epoch = times[samples[0].Packet]
-			periodOffset = timelineEnd
-			// A recording's next period starts when it was captured, not where the last one ended.
-			if p.rd.playback && !firstProgram.IsZero() && !programTime.IsZero() {
-				periodOffset = max(periodOffset, programTime.Sub(firstProgram))
-			}
-			reset = false
-		}
-		for _, s := range samples {
-			elapsed := periodOffset + times[s.Packet] - epoch
-			if hole := elapsed - timelineEnd; p.rd.playback && hole > playbackGap {
-				start = start.Add(-hole)
-			}
-			ahead := elapsed - time.Since(start)
-			if elapsed < 0 || ahead > time.Minute {
-				return errors.New("hls: timestamp discontinuity; reconnect required")
-			}
-			if err := p.rd.wait(ahead); err != nil {
-				return err
-			}
-			timelineEnd = max(timelineEnd, elapsed+time.Duration(s.Duration)*time.Second/time.Duration(s.TimeScale))
-			// Anchor once per track, then retain integer source-clock deltas.
-			timing, _ := core.GetSampleTiming(s.Packet)
-			origin, ok := origins[s.TrackID]
-			if !ok {
-				clock := uint64(clocks[s.TrackID])
-				origin = trackOrigin{timing.DecodeTime, uint64(elapsed)/uint64(time.Second)*clock + uint64(elapsed)%uint64(time.Second)*clock/uint64(time.Second)}
-				origins[s.TrackID] = origin
-			}
-			timing.DecodeTime = origin.output + timing.DecodeTime - origin.input
-			timing.ClockID = p.ID
-			core.SetSampleTiming(s.Packet, timing)
-			s.Packet.Timestamp = uint32(timing.DecodeTime) + timing.CompositionOffset
-
-			p.Recv += len(s.Packet.Payload)
-			if r := receivers[s.TrackID]; r != nil {
-				r.WriteRTP(s.Packet)
-			}
+		if err := timeline.Push(batch); err != nil {
+			return err
 		}
 		select {
 		case <-p.rd.ctx.Done():
 			return p.rd.ctx.Err()
-		case batch := <-next:
-			if batch.err != nil {
-				return batch.err
+		case next := <-next:
+			if next.err != nil {
+				return next.err
 			}
-			programTime = batch.programTime
-			if batch.discontinuity {
-				reset = true
-				lastDecode = make(map[uint32]uint64)
-				origins = make(map[uint32]trackOrigin)
-			}
-			samples = batch.samples
+			batch = next.Batch
 		}
 	}
 }
 
-// A recording resuming this long after its timeline ended has a gap: the gap stays in the
-// timestamps, but playing on needn't wait it out.
-const playbackGap = time.Second
-
 type sampleBatch struct {
-	samples       []mp4.Sample
-	discontinuity bool
-	programTime   time.Time
-	err           error
+	mp4.Batch
+	err error
 }
 
 // One segment is prefetched while the current one is paced. The unbuffered
@@ -233,11 +163,14 @@ func (p *Producer) readSegment() sampleBatch {
 		if !p.dem.Compatible(next) {
 			return sampleBatch{err: errors.New("hls: track configuration changed; reconnect required")}
 		}
+		if !discontinuity {
+			// The same period under a new init URL: its timing goes on where it was.
+			next.Continue(p.dem)
+		}
 		p.dem = next
 	}
 	p.segment = seg
-	samples, err := p.dem.Demux(data)
-	return sampleBatch{samples, discontinuity, seg.programTime, err}
+	// A byte range of a single-file recording may give absolute data offsets.
+	samples, err := p.dem.DemuxAt(data, uint64(max(seg.offset, 0)))
+	return sampleBatch{mp4.Batch{Samples: samples, Discontinuity: discontinuity, ProgramTime: seg.programTime, GapBefore: seg.gapBefore}, err}
 }
-
-type trackOrigin struct{ input, output uint64 }

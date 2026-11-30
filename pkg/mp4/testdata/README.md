@@ -47,3 +47,20 @@ for name in progressive progressive-hevc; do
     -of json=compact=1 "pkg/mp4/testdata/$name.mp4" > "pkg/mp4/testdata/$name.json"
 done
 ```
+
+## Smooth Streaming (PIFF) fixture
+
+`piff.mp4` is laid out like Nx Witness `media.mp4`: ffmpeg's ismv muxer, `tfxd` fragment
+times instead of `tfdt`, one track per moof, H.265 `hev1` with in-band parameter sets and
+MP3 audio, both on a 100 ns timescale.
+
+```sh
+ffmpeg -y -f lavfi -i testsrc2=size=128x96:rate=10 \
+  -f lavfi -i sine=frequency=440:sample_rate=16000 -t 1.5 \
+  -c:v libx265 -preset ultrafast -x265-params log-level=error:pools=1 \
+  -tag:v hev1 -g 10 -bf 0 -c:a libmp3lame -b:a 32k -ar 16000 -ac 1 \
+  -avoid_negative_ts make_zero -f ismv pkg/mp4/testdata/piff.mp4
+ffprobe -v error -show_packets -show_streams -show_data_hash sha256 \
+  -show_entries packet=stream_index,dts,pts,duration,size,data_hash:stream=index,id,time_base,codec_name \
+  -of json=compact=1 pkg/mp4/testdata/piff.mp4 > pkg/mp4/testdata/piff.json
+```

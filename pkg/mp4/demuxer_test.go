@@ -23,7 +23,8 @@ func fixture(t testing.TB, name string) []byte {
 }
 
 func TestFFprobeOracle(t *testing.T) {
-	for _, name := range []string{"h264", "h265"} {
+	// piff is Smooth Streaming fMP4 from ffmpeg's ismv muxer, as Nx Witness serves media.mp4.
+	for name, fragments := range map[string]int{"h264": 11, "h265": 11, "piff": 4} {
 		t.Run(name, func(t *testing.T) {
 			data := fixture(t, name)
 			var oracle struct {
@@ -77,7 +78,7 @@ func TestFFprobeOracle(t *testing.T) {
 					n++
 				}
 			}
-			require.GreaterOrEqual(t, n, 11)
+			require.GreaterOrEqual(t, n, fragments)
 		})
 	}
 }
@@ -231,13 +232,39 @@ func TestSampleEntryAliases(t *testing.T) {
 }
 
 func TestCompositionOffsetLimit(t *testing.T) {
-	for _, cts := range []uint32{0xffffffff, 100000} {
+	fragment := func(cts uint32) []byte {
 		tfhd := atom("tfhd", words(1, 1, 0, 0))
 		moof := atom("moof", atom("traf", tfhd, atom("tfdt", words(0, 0)), atom("trun", words(1<<24|0x800, 1, cts))))
 		binary.BigEndian.PutUint64(moof[32:], uint64(len(moof)+8))
-		_, err := testDemuxer().Demux(append(moof, atom("mdat", []byte{1, 2})...))
-		require.ErrorContains(t, err, "composition offset")
+		return append(moof, atom("mdat", []byte{1, 2})...)
 	}
+	// Low frame rates with B-frames reach past 16 bits; the timing carries 32.
+	_, err := testDemuxer().Demux(fragment(100000))
+	require.NoError(t, err)
+	coarse := testDemuxer()
+	coarse.tracks[1].scale = 1 // one tick a second, rescaled to 48 kHz
+	_, err = coarse.Demux(fragment(1 << 20))
+	require.ErrorContains(t, err, "composition offset", "beyond the timing's 32-bit field")
+
+	// Negative offsets in a track's first fragment delay its presentation instead.
+	d := testDemuxer()
+	samples, err := d.Demux(fragment(0xffffffff))
+	require.NoError(t, err)
+	timing, _ := core.GetSampleTiming(samples[0].Packet)
+	require.Zero(t, timing.CompositionOffset)
+	samples, err = d.Demux(fragment(0))
+	require.NoError(t, err)
+	timing, _ = core.GetSampleTiming(samples[0].Packet)
+	require.Equal(t, uint32(1), timing.CompositionOffset)
+	// A larger negative offset later presents the rest of the track that much later.
+	samples, err = d.Demux(fragment(0xfffffffe))
+	require.NoError(t, err)
+	timing, _ = core.GetSampleTiming(samples[0].Packet)
+	require.Zero(t, timing.CompositionOffset)
+	samples, err = d.Demux(fragment(0))
+	require.NoError(t, err)
+	timing, _ = core.GetSampleTiming(samples[0].Packet)
+	require.Equal(t, uint32(2), timing.CompositionOffset)
 }
 
 func TestMdatBoundaryIsEnforced(t *testing.T) {

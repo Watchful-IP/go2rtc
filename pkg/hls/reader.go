@@ -35,6 +35,8 @@ type reader struct {
 	// playback reads a recording: from its first segment, past gaps, to its end.
 	playback bool
 	stale    int
+	// The duration of the gap segments skipped since the last segment returned.
+	gapBefore time.Duration
 }
 
 // NewReader retains the byte-stream API for MPEG-TS callers.
@@ -125,6 +127,7 @@ func (r *reader) nextSegment() (segment, []byte, error) {
 					return segment{}, nil, errors.New("hls: segment gap; reconnect required")
 				}
 				// A recording keeps the gap in its timestamps; there is nothing to fetch.
+				r.gapBefore += s.duration
 				r.next = s.sequence + 1
 				r.started = true
 				r.stale = 0
@@ -144,6 +147,7 @@ func (r *reader) nextSegment() (segment, []byte, error) {
 			r.next = s.sequence + 1
 			r.started = true
 			r.stale = 0
+			s.gapBefore, r.gapBefore = r.gapBefore, 0
 			return s, data, nil
 		}
 		if r.playlist.end || r.playback && r.stale >= playbackStaleReloads {

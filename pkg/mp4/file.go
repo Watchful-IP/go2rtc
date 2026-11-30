@@ -54,6 +54,17 @@ func OpenFile(r io.ReaderAt, size int64) (*FileProducer, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Offer only the tracks it reads.
+	var read []*core.Media
+	for _, media := range medias {
+		for _, t := range tracks {
+			if t.config.codec == media.Codecs[0] {
+				read = append(read, media)
+				break
+			}
+		}
+	}
+	medias = read
 	ctx, cancel := context.WithCancel(context.Background())
 	return &FileProducer{Connection: core.Connection{ID: core.NewID(), FormatName: "mp4/file", Medias: medias}, reader: r, tracks: tracks, ctx: ctx, cancel: cancel}, nil
 }

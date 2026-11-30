@@ -123,12 +123,28 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 		case core.CodecOpus, core.CodecMP3: // no changes
 		case core.CodecPCMA, core.CodecPCMU, core.CodecPCM, core.CodecPCML:
 			codec.Name = core.CodecFLAC
-			if codec.Channels == 2 {
+			stereo := codec.Channels == 2
+			if stereo {
 				// hacky way for support two channels audio
 				codec.Channels = 1
 				codec.ClockRate *= 2
 			}
 			handler.Handler = pcm.FLACEncoder(track.Codec.Name, codec.ClockRate, handler.Handler)
+			if flac := handler.Handler; stereo && flac != nil {
+				// Watchful: timed packets move to the doubled clock with their samples.
+				handler.Handler = func(packet *rtp.Packet) {
+					if timing, ok := core.GetSampleTiming(packet); ok {
+						clone := *packet
+						timing.DecodeTime *= 2
+						timing.Duration *= 2
+						timing.CompositionOffset *= 2
+						core.SetSampleTiming(&clone, timing)
+						clone.Timestamp = packet.Timestamp * 2
+						packet = &clone
+					}
+					flac(packet)
+				}
+			}
 
 		default:
 			handler.Handler = nil

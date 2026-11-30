@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -318,4 +321,181 @@ func TestPlaybackKeepsAGapBetweenPeriodsWithoutWaitingItOut(t *testing.T) {
 			require.Less(t, gap, time.Second, "live closes the gap up, as before")
 		})
 	}
+}
+
+func TestPlaybackKeepsADeclaredGapAcrossADiscontinuity(t *testing.T) {
+	// EXT-X-GAP segments with no PROGRAM-DATE-TIME, then a discontinuity: their EXTINF
+	// is all that says how long the recording was missing.
+	init, segment := mp4Fixture(t, "h264")
+	for name, gap := range map[string]string{
+		"discontinuity on the gap":    "#EXT-X-DISCONTINUITY\n#EXT-X-GAP\n#EXTINF:3,\ngap\n#EXT-X-GAP\n#EXTINF:2,\ngap\n#EXTINF:1.1,\nseg\n",
+		"discontinuity after the gap": "#EXT-X-GAP\n#EXTINF:3,\ngap\n#EXT-X-GAP\n#EXTINF:2,\ngap\n#EXT-X-DISCONTINUITY\n#EXTINF:1.1,\nseg\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/init":
+					w.Write(init)
+				case "/seg":
+					w.Write(segment)
+				default:
+					io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:1.1,\nseg\n"+gap+"#EXT-X-ENDLIST")
+				}
+			}))
+			defer server.Close()
+			open := func(open func(*http.Response) (core.Producer, error)) (core.Producer, *core.Receiver, uint32) {
+				res, err := http.Get(server.URL + "/index")
+				require.NoError(t, err)
+				p, err := open(res)
+				require.NoError(t, err)
+				media := p.GetMedias()[1]
+				r, err := p.GetTrack(media, media.Codecs[0])
+				require.NoError(t, err)
+				return p, r, media.Codecs[0].ClockRate
+			}
+
+			p, r, clock := open(OpenPlayback)
+			defer p.Stop()
+			var last, widest uint32
+			first := true
+			r.Input = func(packet *core.Packet) {
+				if !first {
+					widest = max(widest, packet.Timestamp-last)
+				}
+				first, last = false, packet.Timestamp
+			}
+			started := time.Now()
+			require.ErrorIs(t, p.Start(), io.EOF)
+			jump := time.Duration(widest) * time.Second / time.Duration(clock)
+			require.InDelta(t, 5, jump.Seconds(), 0.3, "the next period starts after the declared gap")
+			require.Less(t, time.Since(started), 3500*time.Millisecond, "the gap is not waited out")
+
+			live, _, _ := open(OpenResponse)
+			defer live.Stop()
+			require.ErrorContains(t, live.Start(), "segment gap", "live is unchanged")
+		})
+	}
+}
+
+func TestByteRangesOfASingleFileWithAbsoluteOffsets(t *testing.T) {
+	// One file, fragments addressed by byte range, written by ffmpeg without
+	// default_base_moof: each tfhd base is an offset into the whole file.
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	path := filepath.Join(t.TempDir(), "all.mp4")
+	out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "../mp4/testdata/h264.mp4", "-c", "copy", "-movflags", "frag_keyframe+empty_moov", path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+	var moofs []int
+	for p := 0; p+8 <= len(data); p += int(binary.BigEndian.Uint32(data[p:])) {
+		switch string(data[p+4 : p+8]) {
+		case "moov":
+			playlist += fmt.Sprintf("#EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"%d@0\"\n", p+int(binary.BigEndian.Uint32(data[p:])))
+		case "moof":
+			moofs = append(moofs, p)
+		case "mfra":
+			moofs = append(moofs, p)
+		}
+	}
+	if string(data[moofs[len(moofs)-1]+4:moofs[len(moofs)-1]+8]) != "mfra" {
+		moofs = append(moofs, len(data))
+	}
+	for i := 0; i+1 < len(moofs); i++ {
+		playlist += fmt.Sprintf("#EXTINF:0.1,\n#EXT-X-BYTERANGE:%d@%d\nall.mp4\n", moofs[i+1]-moofs[i], moofs[i])
+	}
+	playlist += "#EXT-X-ENDLIST\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/all.mp4" {
+			http.ServeContent(w, r, "all.mp4", time.Time{}, bytes.NewReader(data))
+			return
+		}
+		io.WriteString(w, playlist)
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL + "/index.m3u8")
+	require.NoError(t, err)
+	p, err := OpenPlayback(res)
+	require.NoError(t, err, "the first segment's absolute offsets too")
+	defer p.Stop()
+	media := p.GetMedias()[0]
+	r, err := p.GetTrack(media, media.Codecs[0])
+	require.NoError(t, err)
+	count := 0
+	r.Input = func(*core.Packet) { count++ }
+	require.ErrorIs(t, p.Start(), io.EOF)
+	require.Equal(t, 11, count)
+}
+
+func TestInitRefreshedUnderANewURLKeepsTheTimeline(t *testing.T) {
+	// CMAF with negative composition offsets whose EXT-X-MAP changes only its URL partway:
+	// the same period, so decode times go on rather than restart their lift.
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	path := filepath.Join(t.TempDir(), "cmaf.mp4")
+	out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-i", "../mp4/testdata/h264.mp4", "-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets", "-frag_duration", "300000", path).CombinedOutput()
+	require.NoError(t, err, string(out))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var init []byte
+	var fragments [][]byte
+	for p := 0; p+8 <= len(data); {
+		size := int(binary.BigEndian.Uint32(data[p:]))
+		switch string(data[p+4 : p+8]) {
+		case "moov":
+			init = data[:p+size]
+		case "moof":
+			fragments = append(fragments, data[p:p+size])
+		case "mdat":
+			fragments[len(fragments)-1] = append(fragments[len(fragments)-1], data[p:p+size]...)
+		}
+		p += size
+	}
+	require.Greater(t, len(fragments), 2)
+	playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init?v=1\"\n"
+	for i := range fragments {
+		if i == len(fragments)/2 {
+			playlist += "#EXT-X-MAP:URI=\"init?v=2\"\n"
+		}
+		playlist += fmt.Sprintf("#EXTINF:0.1,\nseg%d\n", i)
+	}
+	playlist += "#EXT-X-ENDLIST\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/init":
+			w.Write(init)
+		case strings.HasPrefix(r.URL.Path, "/seg"):
+			var i int
+			fmt.Sscanf(r.URL.Path, "/seg%d", &i)
+			w.Write(fragments[i])
+		default:
+			io.WriteString(w, playlist)
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL + "/index")
+	require.NoError(t, err)
+	p, err := OpenPlayback(res)
+	require.NoError(t, err)
+	defer p.Stop()
+	media := p.GetMedias()[0]
+	r, err := p.GetTrack(media, media.Codecs[0])
+	require.NoError(t, err)
+	var last uint64
+	frames := 0
+	r.Input = func(packet *core.Packet) {
+		timing, _ := core.GetSampleTiming(packet)
+		if frames > 0 {
+			require.Greater(t, timing.DecodeTime, last, "frame %d", frames)
+		}
+		last = timing.DecodeTime
+		frames++
+	}
+	require.ErrorIs(t, p.Start(), io.EOF)
+	require.Equal(t, 11, frames)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -31,6 +32,12 @@ func (d *Demuxer) Probe(init []byte) ([]*core.Media, error) {
 		if err != nil {
 			return nil, err
 		}
+		var movieScale uint32
+		for _, b := range cs {
+			if b.name == "mvhd" {
+				movieScale, _ = timedField(b.data)
+			}
+		}
 		for _, b := range cs {
 			switch b.name {
 			case "trak":
@@ -38,6 +45,7 @@ func (d *Demuxer) Probe(init []byte) ([]*core.Media, error) {
 				if err != nil {
 					return nil, err
 				}
+				t.lead = editLeadIn(init, b, movieScale, t.scale)
 				if id == 0 || tracks[id] != nil {
 					return nil, errors.New("mp4: invalid or duplicate track ID")
 				}
@@ -79,6 +87,9 @@ func (d *Demuxer) Probe(init []byte) ([]*core.Media, error) {
 		}
 	}
 	if len(medias) == 0 {
+		if name := unsupportedVideo(tracks); name != "" {
+			return nil, fmt.Errorf("mp4: unsupported video codec %q requires ffmpeg", name)
+		}
 		return nil, errors.New("mp4: no supported tracks")
 	}
 	d.tracks = tracks
@@ -140,10 +151,63 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 	case "avc1", "avc3", "hvc1", "hev1":
 		skip = 78
 	case "mp4a":
+		// QuickTime sound entries (ffmpeg's -f mov) grow by version: 16 more bytes in
+		// version 1, 36 in version 2.
 		skip = 28
+		if len(entry.data) >= 10 {
+			switch binary.BigEndian.Uint16(entry.data[8:]) {
+			case 1:
+				skip = 44
+			case 2:
+				skip = 64
+			}
+		}
 	case "encv", "enca":
 		return 0, nil, errors.New("mp4: encrypted tracks require ffmpeg")
+	case ".mp3":
+		// QuickTime's MP3 entry (ffmpeg's -f mov); MP4 files carry MP3 in mp4a.
+		if len(entry.data) < 28 {
+			return 0, nil, errInvalidMP4
+		}
+		if channels, rate := soundLayout(entry.data); channels > 0 && channels <= 2 && rate > 0 {
+			t.codec = &core.Codec{Name: core.CodecMP3, ClockRate: rate, Channels: uint8(channels)}
+		}
+		return id, t, nil
+	case "alaw", "ulaw", "Opus":
+		// G.711 (QuickTime sample entries) and Opus need nothing from their child boxes.
+		if len(entry.data) < 28 {
+			return 0, nil, errInvalidMP4
+		}
+		channels, rate := soundLayout(entry.data)
+		if channels == 0 || channels > 8 || rate == 0 {
+			// A layout it cannot pass through drops the track, never the file.
+			return id, t, nil
+		}
+		switch entry.name {
+		case "alaw", "ulaw":
+			// Mono or stereo at a rate the MP4 consumer's FLAC can frame, stereo at twice it.
+			if channels > 2 || !flacRate(rate) || !flacRate(rate*channels) {
+				return id, t, nil
+			}
+			name := core.CodecPCMA
+			if entry.name == "ulaw" {
+				name = core.CodecPCMU
+			}
+			t.codec = &core.Codec{Name: name, ClockRate: rate, Channels: uint8(channels)}
+		default:
+			// Only mono and stereo Opus (channel mapping family 0) pass through as they
+			// are; another layout drops the track. Opus always runs at 48 kHz and is
+			// described in stereo whatever it carries.
+			if !simpleOpus(data, entry) {
+				return id, t, nil
+			}
+			t.codec = &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+		}
+		return id, t, nil
 	default:
+		if handler := string(handler.data[8:12]); handler == "vide" {
+			t.unsupported = entry.name
+		}
 		return id, t, nil
 	}
 	if len(entry.data) < skip {
@@ -152,6 +216,16 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 	cs, err := boxes(data, entry.payload+skip, entry.end)
 	if err != nil {
 		return 0, nil, err
+	}
+	if entry.name == "mp4a" {
+		// QuickTime keeps the esds inside a wave box.
+		for _, c := range cs {
+			if c.name == "wave" {
+				if inner, err := children(data, c); err == nil {
+					cs = append(cs, inner...)
+				}
+			}
+		}
 	}
 	for _, c := range cs {
 		switch {
@@ -173,9 +247,21 @@ func probeTrack(data []byte, b box) (uint32, *track, error) {
 			if len(c.data) < 4 {
 				return 0, nil, errInvalidMP4
 			}
-			conf, err := audioConfig(c.data[4:], 0)
+			objectType, conf, err := audioConfig(c.data[4:], 0)
 			if err != nil {
 				return 0, nil, err
+			}
+			if objectType == 0x69 || objectType == 0x6b {
+				// MPEG-2 or MPEG-1 audio: Nx Witness serves camera audio as MP3.
+				channels, rate := binary.BigEndian.Uint16(entry.data[16:]), binary.BigEndian.Uint16(entry.data[24:])
+				if channels > 255 {
+					channels = 0
+				}
+				if channels == 0 || rate == 0 {
+					return 0, nil, errors.New("mp4: invalid MP3 sample entry")
+				}
+				t.codec = &core.Codec{Name: core.CodecMP3, ClockRate: uint32(rate), Channels: uint8(channels)}
+				break
 			}
 			// Limit to AAC-LC, whose sample duration and channel model the muxer supports.
 			if len(conf) < 2 || conf[0]>>3 != 2 || (conf[0]&7)<<1|conf[1]>>7 >= 13 || conf[1]>>3&15 == 0 || conf[1]&7 != 0 {
@@ -279,10 +365,11 @@ func hevcConfig(data []byte) ([]byte, error) {
 	return conf, nil
 }
 
-// ISO 14496-1 descriptors have variable-length (1 to 4 byte) sizes.
-func audioConfig(data []byte, depth int) ([]byte, error) {
+// ISO 14496-1 descriptors have variable-length (1 to 4 byte) sizes. It returns the
+// decoder's object type indication and its specific info, either of which may be absent.
+func audioConfig(data []byte, depth int) (byte, []byte, error) {
 	if depth > 3 {
-		return nil, errInvalidMP4
+		return 0, nil, errInvalidMP4
 	}
 	for len(data) > 0 {
 		tag := data[0]
@@ -299,17 +386,18 @@ func audioConfig(data []byte, depth int) ([]byte, error) {
 			}
 		}
 		if !done || n > len(data) {
-			return nil, errInvalidMP4
+			return 0, nil, errInvalidMP4
 		}
 		body := data[:n]
 		data = data[n:]
 		skip := 0
+		var objectType byte
 		switch tag {
 		case 5:
-			return body, nil
+			return 0, body, nil
 		case 3:
 			if len(body) < 3 {
-				return nil, errInvalidMP4
+				return 0, nil, errInvalidMP4
 			}
 			flags := body[2]
 			skip = 3
@@ -318,7 +406,7 @@ func audioConfig(data []byte, depth int) ([]byte, error) {
 			}
 			if flags&64 != 0 {
 				if skip >= len(body) {
-					return nil, errInvalidMP4
+					return 0, nil, errInvalidMP4
 				}
 				skip += 1 + int(body[skip])
 			}
@@ -327,21 +415,27 @@ func audioConfig(data []byte, depth int) ([]byte, error) {
 			}
 		case 4:
 			skip = 13
+			if len(body) > 0 {
+				objectType = body[0]
+			}
 		default:
 			continue
 		}
 		if skip > len(body) {
-			return nil, errInvalidMP4
+			return 0, nil, errInvalidMP4
 		}
-		conf, err := audioConfig(body[skip:], depth+1)
+		inner, conf, err := audioConfig(body[skip:], depth+1)
 		if err != nil {
-			return nil, err
+			return 0, nil, err
 		}
-		if conf != nil {
-			return conf, nil
+		if inner != 0 {
+			objectType = inner
+		}
+		if conf != nil || objectType != 0 {
+			return objectType, conf, nil
 		}
 	}
-	return nil, nil
+	return 0, nil, nil
 }
 
 func normalizeNALs(data []byte, length, minSize int) ([]byte, error) {
@@ -374,4 +468,109 @@ func normalizeNALs(data []byte, length, minSize int) ([]byte, error) {
 		return data, nil
 	}
 	return out, nil
+}
+
+// editLeadIn is how long a track's edit list holds it back before its first sample, in
+// its own timescale: the leading empty edits, less where the edit after them starts in the
+// media (ffmpeg pairs an empty edit with a media start to cancel a B-frame delay). It
+// applies to fragments as to the movie's own tables. A start beyond the lead-in (a trim)
+// and other edits are ignored, as they always were here.
+func editLeadIn(data []byte, trak box, movieScale, scale uint32) uint64 {
+	edts, err := child(data, trak, "edts")
+	if err != nil || movieScale == 0 {
+		return 0
+	}
+	elst, err := child(data, edts, "elst")
+	if err != nil {
+		return 0
+	}
+	r := fields{data: elst.data}
+	version := r.u32() >> 24
+	count := r.u32()
+	var lead, start uint64
+	for i := uint32(0); i < count && i < 16 && r.err == nil; i++ {
+		var duration uint64
+		var media int64
+		if version == 1 {
+			duration, media = r.u64(), int64(r.u64())
+		} else {
+			duration, media = uint64(r.u32()), int64(int32(r.u32()))
+		}
+		rate := r.u32()
+		if r.err != nil {
+			break
+		}
+		if media != -1 {
+			if media > 0 && rate == 1<<16 {
+				start = uint64(media)
+			}
+			break
+		}
+		lead += duration
+	}
+	if lead > 24*60*60*uint64(movieScale) {
+		return 0
+	}
+	ticks, ok := rescaleTime(lead, movieScale, scale)
+	if !ok || ticks <= start {
+		return 0
+	}
+	return ticks - start
+}
+
+// simpleOpus reports whether an Opus sample entry's dOps describes one or two channels with
+// channel mapping family 0 and no output gain.
+func simpleOpus(data []byte, entry box) bool {
+	cs, err := boxes(data, entry.payload+28, entry.end)
+	if err != nil {
+		return false
+	}
+	for _, c := range cs {
+		if c.name == "dOps" {
+			// Version, OutputChannelCount, PreSkip, InputSampleRate, OutputGain, ChannelMappingFamily.
+			// The muxer writes no gain, so a track that needs one is dropped, not played
+			// at the wrong level.
+			return len(c.data) >= 11 && c.data[1] >= 1 && c.data[1] <= 2 && c.data[8] == 0 && c.data[9] == 0 && c.data[10] == 0
+		}
+	}
+	return false
+}
+
+// unsupportedVideo names a video codec of the movie it cannot play when no video track can
+// be played, or is empty.
+func unsupportedVideo(tracks map[uint32]*track) string {
+	var unsupported string
+	for _, t := range tracks {
+		if t.codec != nil && t.codec.Kind() == core.KindVideo {
+			return ""
+		}
+		if t.unsupported != "" {
+			unsupported = t.unsupported
+		}
+	}
+	return unsupported
+}
+
+// soundLayout reads a sound sample entry's channels and rate, from the QuickTime version 2
+// fields when it has them (more than two channels, or rates over 65535 Hz).
+func soundLayout(data []byte) (channels, rate uint32) {
+	if binary.BigEndian.Uint16(data[8:]) == 2 {
+		if len(data) < 44 {
+			return 0, 0
+		}
+		r := math.Float64frombits(binary.BigEndian.Uint64(data[32:]))
+		if r < 1 || r > 1<<20 || r != math.Trunc(r) {
+			return 0, 0
+		}
+		return binary.BigEndian.Uint32(data[40:]), uint32(r)
+	}
+	return uint32(binary.BigEndian.Uint16(data[16:])), uint32(binary.BigEndian.Uint16(data[24:]))
+}
+
+func flacRate(rate uint32) bool {
+	switch rate {
+	case 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000:
+		return true
+	}
+	return false
 }
