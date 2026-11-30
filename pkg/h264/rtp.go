@@ -30,9 +30,10 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 		data := packet.Payload
 
 		// Pion rejects empty payloads; ignore them without breaking a FU-A.
-		// A padding-only packet may still consume the next sequence number.
+		// A padding-only packet consumes the next sequence number; any other
+		// empty packet does not count as a fragment.
 		if len(data) == 0 {
-			if inFU && packet.SequenceNumber == fuSeqNum+1 {
+			if inFU && packet.Padding && packet.SequenceNumber == fuSeqNum+1 {
 				fuSeqNum = packet.SequenceNumber
 			}
 			return

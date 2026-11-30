@@ -278,7 +278,13 @@ func TestRTPDepayIgnoresEmptyPacketInsideFUA(t *testing.T) {
 	depay(&rtp.Packet{Header: rtp.Header{SequenceNumber: 21, Padding: true}})
 	depay(fuA(5, false, true, 22, []byte{0xDD}))
 
-	require.Len(t, got, 2)
+	// An unpadded empty packet that reuses the next fragment's sequence number.
+	depay(fuA(5, true, false, 30, []byte{0xEE}))
+	depay(&rtp.Packet{Header: rtp.Header{SequenceNumber: 31}})
+	depay(fuA(5, false, true, 31, []byte{0xFF}))
+
+	require.Len(t, got, 3)
 	require.Equal(t, JoinNALU([]byte{0x65, 0xAA, 0xBB}), got[0])
 	require.Equal(t, JoinNALU([]byte{0x65, 0xCC, 0xDD}), got[1])
+	require.Equal(t, JoinNALU([]byte{0x65, 0xEE, 0xFF}), got[2])
 }
