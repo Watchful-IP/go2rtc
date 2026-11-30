@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/mp4"
@@ -73,29 +74,68 @@ func open(req *http.Request, body io.ReadCloser, playback bool) (core.Producer, 
 		rd.Close()
 		return nil, err
 	}
-	return &Producer{Connection: core.Connection{ID: core.NewID(), FormatName: "hls/fmp4", RemoteAddr: req.URL.Host, Medias: medias, Transport: rd}, rd: rd, dem: dem, first: samples, segment: seg}, nil
+	// Track IDs hold across compatible inits; the codecs the receivers hold are this init's.
+	ids := make(map[*core.Codec]uint32)
+	for _, media := range medias {
+		for _, codec := range media.Codecs {
+			ids[codec] = dem.GetTrackID(codec)
+		}
+	}
+	return &Producer{Connection: core.Connection{ID: core.NewID(), FormatName: "hls/fmp4", RemoteAddr: req.URL.Host, Medias: medias, Transport: rd}, rd: rd, dem: dem, ids: ids, first: samples, segment: seg}, nil
 }
 
 type Producer struct {
 	core.Connection
-	rd      *reader
-	dem     *mp4.Demuxer
-	first   []mp4.Sample
-	segment segment
+	rd *reader
+	// dem is owned by the reading goroutine once Start runs; ids maps each media's codec to
+	// its track, taken from the first init, since a later init's codecs are not the ones
+	// the receivers hold.
+	dem *mp4.Demuxer
+	ids map[*core.Codec]uint32
+	// receivers maps track IDs to the tracks asked for, under tracksMu, which GetTrack also
+	// holds while it adds one, so a track asked for while the stream runs gets its packets.
+	tracksMu  sync.Mutex
+	receivers map[uint32]*core.Receiver
+	first     []mp4.Sample
+	segment   segment
+}
+
+func (p *Producer) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	p.tracksMu.Lock()
+	defer p.tracksMu.Unlock()
+	r, err := p.Connection.GetTrack(media, codec)
+	if err != nil {
+		return nil, err
+	}
+	if p.receivers == nil {
+		p.receivers = make(map[uint32]*core.Receiver)
+	}
+	if id, ok := p.ids[codec]; ok {
+		p.receivers[id] = r
+	}
+	return r, nil
+}
+
+func (p *Producer) receiver(trackID uint32) *core.Receiver {
+	p.tracksMu.Lock()
+	defer p.tracksMu.Unlock()
+	return p.receivers[trackID]
+}
+
+func (p *Producer) Stop() error {
+	p.tracksMu.Lock()
+	defer p.tracksMu.Unlock()
+	return p.Connection.Stop()
 }
 
 func (p *Producer) Start() error {
-	receivers := make(map[uint32]*core.Receiver)
-	for _, r := range p.Receivers {
-		receivers[p.dem.GetTrackID(r.Codec)] = r
-	}
 	timeline := mp4.NewTimeline(p.dem, p.ID)
 	timeline.Pace = true
 	timeline.Playback = p.rd.playback
 	timeline.Wait = p.rd.wait
 	timeline.Write = func(trackID uint32, packet *core.Packet) {
 		p.Recv += len(packet.Payload)
-		if r := receivers[trackID]; r != nil {
+		if r := p.receiver(trackID); r != nil {
 			r.WriteRTP(packet)
 		}
 	}
