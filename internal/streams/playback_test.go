@@ -185,15 +185,18 @@ func TestAConnectionIsTreatedAsWhatItWasDialledAs(t *testing.T) {
 	p.mu.Unlock()
 
 	p.start()
-	require.Eventually(t, func() bool { return opens.Load() == 2 }, time.Second, 5*time.Millisecond)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	require.True(t, p.playback, "the redial is the recording")
-	select {
-	case <-p.receivers[0].Done():
-	case <-time.After(time.Second):
-		t.Fatal("the recording's own track did not end")
-	}
+	// Polled, not awaited under p.mu: ending the recording's track takes the lock.
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		select {
+		case <-p.receivers[0].Done():
+			return p.playback
+		default:
+			return false
+		}
+	}, time.Second, 5*time.Millisecond, "the redial is the recording, and its own track ends")
+	require.EqualValues(t, 2, opens.Load())
 }
 
 func TestAPlayingRecordingTakesNoNewTrack(t *testing.T) {
