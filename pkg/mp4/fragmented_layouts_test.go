@@ -141,6 +141,23 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		require.NotEmpty(t, p.Medias)
 		require.Equal(t, core.CodecH264, p.Medias[0].Codecs[0].Name)
 	})
+	t.Run("long progressive file with G.711 keeps its video", func(t *testing.T) {
+		// QuickTime G.711 counts every byte as a sample: 130 s is over the file reader's
+		// sample budget, so the track is left out of files as it always was.
+		path := filepath.Join(t.TempDir(), "alaw.mov")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000",
+			"-t", "130", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-c:a", "pcm_alaw", "-f", "mov", path).CombinedOutput()
+		if err != nil {
+			t.Skipf("this ffmpeg cannot write it: %s", out)
+		}
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p, err := OpenFile(bytes.NewReader(data), int64(len(data)))
+		require.NoError(t, err)
+		defer p.Stop()
+		require.Len(t, p.Medias, 1)
+		require.Equal(t, core.CodecH264, p.Medias[0].Codecs[0].Name)
+	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
 			path := filepath.Join(t.TempDir(), codec+".mp4")

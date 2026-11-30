@@ -35,6 +35,12 @@ func fileTracks(data []byte, dem *Demuxer, extents []fileExtent) (tracks []*file
 		if conf == nil || conf.codec == nil {
 			continue
 		}
+		switch conf.codec.Name {
+		case core.CodecOpus, core.CodecPCMA, core.CodecPCMU:
+			// Read for fragmented streams only: Opus's priming edit trims its start, and
+			// QuickTime G.711 counts every byte as a sample. Files keep the video they had.
+			continue
+		}
 		if trak.Mdia == nil || trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil {
 			return nil, errInvalidMP4
 		}
@@ -48,11 +54,6 @@ func fileTracks(data []byte, dem *Demuxer, extents []fileExtent) (tracks []*file
 		}
 		lead, err := editLead(trak, movie.Mvhd.Timescale, samples, conf.scale)
 		if err != nil {
-			if conf.codec.Name == core.CodecOpus {
-				// Opus's priming edit trims its start, which the file reader cannot play;
-				// the track is left out, as it was before Opus was read at all.
-				continue
-			}
 			return nil, err
 		}
 		for i := range samples {

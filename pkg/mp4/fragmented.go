@@ -83,11 +83,19 @@ func OpenResponse(res *http.Response, playback bool) (core.Producer, error) {
 	}
 	body := newIdleReader(res.Body, streamIdle)
 	r := bufio.NewReaderSize(body, 1<<20)
+	// The open deadline starts before sniffing: a source that trickles its initialization
+	// must not hold the opening either. A progressive file leaves it for the file reader's
+	// own limits.
+	deadline := time.AfterFunc(openTimeout, func() { _ = body.Close() })
 	if !sniff(r, res) {
+		if !deadline.Stop() {
+			_ = body.Close()
+			return nil, errors.New("mp4: no playable fragment in time")
+		}
 		res.Body = readCloser{r, body}
 		return OpenFileResponse(res)
 	}
-	p, err := OpenFragmented(r, body, playback)
+	p, err := openFragmented(r, body, playback, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -217,11 +225,15 @@ func sniffBoxes(r *bufio.Reader) (fragmented, decided bool) {
 // OpenFragmented reads the initialization and first fragment before returning, so a
 // stream it cannot read fails here rather than once started. It takes ownership of body.
 func OpenFragmented(r *bufio.Reader, body io.Closer, playback bool) (*FragmentedProducer, error) {
+	return openFragmented(r, body, playback, time.AfterFunc(openTimeout, func() { _ = body.Close() }))
+}
+
+// openFragmented: a source that keeps sending but never anything playable must not hold
+// the stream's opening forever; deadline closes body unless the first playable batch
+// stops it first.
+func openFragmented(r *bufio.Reader, body io.Closer, playback bool, deadline *time.Timer) (*FragmentedProducer, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &FragmentedProducer{r: r, body: body, playback: playback, ctx: ctx, cancel: cancel}
-	// A source that keeps sending but never anything playable must not hold the stream's
-	// opening forever; the deadline ends with the first playable batch.
-	p.deadline = time.AfterFunc(openTimeout, func() { _ = body.Close() })
+	p := &FragmentedProducer{r: r, body: body, playback: playback, ctx: ctx, cancel: cancel, deadline: deadline}
 	medias, err := p.open()
 	p.deadline.Stop()
 	if err != nil {

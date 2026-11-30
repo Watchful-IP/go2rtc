@@ -948,3 +948,30 @@ func TestPlayableVideoNearTheOpenDeadlineStillOpens(t *testing.T) {
 	require.NoError(t, err, "the video arrived in time; waiting for audio is gathering's to bound")
 	_ = p.Stop()
 }
+
+func TestATrickledInitializationMeetsTheOpenDeadline(t *testing.T) {
+	defer func(d time.Duration) { openTimeout = d }(openTimeout)
+	openTimeout = 150 * time.Millisecond
+	// A byte at a time: never idle long enough to stall, never done in time.
+	init, _ := fragmentedParts(t, "piff")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		for i := 0; i < len(init) && r.Context().Err() == nil; i++ {
+			_, _ = w.Write(init[i : i+1])
+			w.(http.Flusher).Flush()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	opened := make(chan error, 1)
+	go func() { _, err := OpenResponse(res, false); opened <- err }()
+	select {
+	case err := <-opened:
+		require.ErrorContains(t, err, "in time")
+	case <-time.After(5 * time.Second):
+		_ = res.Body.Close()
+		t.Fatal("a trickled initialization held the opening")
+	}
+}
