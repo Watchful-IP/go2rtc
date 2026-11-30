@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -722,4 +723,71 @@ func TestFailedRangeProbeWaitsForTheFullGET(t *testing.T) {
 	require.NoError(t, err)
 	defer p.Stop()
 	require.IsType(t, &FragmentedProducer{}, p, "a range probe that fails decides nothing")
+}
+
+func TestShortRangeProbeDecidesNothing(t *testing.T) {
+	// The range probe answers with the ftyp alone, which says nothing about the rest.
+	data := fixture(t, "h264")
+	defer func(wait time.Duration) { sniffWait = wait }(sniffWait)
+	sniffWait = 100 * time.Millisecond
+	ftyp := int(binary.BigEndian.Uint32(data))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", ftyp-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[:ftyp])
+			return
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	res, err := http.Get(server.URL)
+	require.NoError(t, err)
+	p, err := OpenResponse(res, true)
+	require.NoError(t, err)
+	defer p.Stop()
+	require.IsType(t, &FragmentedProducer{}, p)
+}
+
+func TestFragmentSpreadOverTwoMdats(t *testing.T) {
+	// One moof whose video samples are in a first mdat and its audio in a second.
+	init, fragments := fragmentedParts(t, "h264")
+	split := func(fragment []byte) []byte {
+		bs, err := boxes(fragment, 0, len(fragment))
+		require.NoError(t, err)
+		moof := append([]byte{}, fragment[bs[0].start:bs[0].end]...)
+		payload := fragment[bs[1].payload:bs[1].end]
+		trafs, err := children(moof, box{start: 0, end: len(moof), payload: 8})
+		require.NoError(t, err)
+		var offsets []int
+		for _, traf := range trafs {
+			if traf.name != "traf" {
+				continue
+			}
+			trun, err := child(moof, traf, "trun")
+			require.NoError(t, err)
+			offsets = append(offsets, trun.payload+8)
+		}
+		if len(offsets) != 2 {
+			return fragment
+		}
+		first := int(binary.BigEndian.Uint32(moof[offsets[0]:]))
+		second := int(binary.BigEndian.Uint32(moof[offsets[1]:]))
+		binary.BigEndian.PutUint32(moof[offsets[1]:], uint32(second+8))
+		at := second - first
+		return bytes.Join([][]byte{moof, atom("mdat", payload[:at]), atom("mdat", payload[at:])}, nil)
+	}
+	data := append([]byte{}, init...)
+	for _, fragment := range fragments {
+		data = append(data, split(fragment)...)
+	}
+	p := openStream(t, data, true)
+	got := record(t, p)
+	require.ErrorIs(t, p.Start(), io.EOF)
+	require.Equal(t, demuxed(t, fixture(t, "h264")), counts(got))
 }

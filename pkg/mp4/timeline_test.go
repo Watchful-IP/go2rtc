@@ -133,3 +133,40 @@ func TestTimelinePeriodsDoNotOverlapInPresentation(t *testing.T) {
 	require.NoError(t, timeline.Push(Batch{Discontinuity: true, Samples: []Sample{frame(0)}}))
 	require.GreaterOrEqual(t, presented[1], presented[0]+4800, "the next period presents after the last frame has finished")
 }
+
+func TestTimelineLaterFramesOfAPeriodDoNotPresentInTheLast(t *testing.T) {
+	frame := func(decode uint64, offset uint32) Sample {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: decode, Duration: 4800, CompositionOffset: offset})
+		return Sample{TrackID: 1, Packet: packet, DecodeTime: decode, Duration: 4800, TimeScale: 48000}
+	}
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	var presented []uint64
+	timeline.Write = func(_ uint32, packet *core.Packet) {
+		timing, _ := core.GetSampleTiming(packet)
+		presented = append(presented, timing.DecodeTime+uint64(timing.CompositionOffset))
+	}
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{frame(0, 9600)}})) // presents 0.2 to 0.3 s
+	// The next period, a frame per fragment: its second frame presents before its first.
+	require.NoError(t, timeline.Push(Batch{Discontinuity: true, Samples: []Sample{frame(0, 9600)}}))
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{frame(4800, 0)}}))
+	require.GreaterOrEqual(t, presented[2], presented[0]+4800)
+}
+
+func TestTimelineWaitsOutAShortGapAfterAPresentationTail(t *testing.T) {
+	// A frame presenting 0.4 s past its decode end, then a declared 0.8 s gap: under a
+	// second, so playback waits it out.
+	frame := func(offset uint32) Sample {
+		packet := &core.Packet{}
+		core.SetSampleTiming(packet, core.SampleTiming{DecodeTime: 0, Duration: 4800, CompositionOffset: offset})
+		return Sample{TrackID: 1, Packet: packet, DecodeTime: 0, Duration: 4800, TimeScale: 48000}
+	}
+	timeline := NewTimeline(testDemuxer(), core.NewID())
+	timeline.Pace, timeline.Playback = true, true
+	var longest time.Duration
+	timeline.Wait = func(d time.Duration) error { longest = max(longest, d); return nil }
+	timeline.Write = func(uint32, *core.Packet) {}
+	require.NoError(t, timeline.Push(Batch{Samples: []Sample{frame(19200)}}))
+	require.NoError(t, timeline.Push(Batch{Discontinuity: true, GapBefore: 800 * time.Millisecond, Samples: []Sample{frame(0)}}))
+	require.Greater(t, longest, 700*time.Millisecond, "the gap was waited out, not skipped")
+}

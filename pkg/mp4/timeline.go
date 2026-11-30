@@ -118,14 +118,10 @@ func (t *Timeline) Push(b Batch) error {
 	}
 	if t.reset {
 		t.epoch = times[samples[0].Packet]
-		t.periodOffset = t.timelineEnd
-		// Nor may it present anything before the last period finished presenting:
-		// reordered frames show after their decode end.
-		for _, s := range samples {
-			timing, _ := core.GetSampleTiming(s.Packet)
-			at := times[s.Packet] - t.epoch + clockEnd(uint64(timing.CompositionOffset), t.clocks[s.TrackID])
-			t.periodOffset = max(t.periodOffset, t.presentEnd-at)
-		}
+		// It starts decoding once the last period has finished presenting, not only
+		// decoding: reordered frames show after their decode end, and the new period's
+		// later fragments may present earlier than its first.
+		t.periodOffset = t.end()
 		if t.Playback {
 			// A recording's next period starts after any gap declared before it, and when it
 			// was captured, not where the last one ended.
@@ -151,7 +147,7 @@ func (t *Timeline) Push(b Batch) error {
 	sort.SliceStable(samples, func(i, j int) bool { return at(samples[i]) < at(samples[j]) })
 	for _, s := range samples {
 		elapsed := at(s)
-		if hole := elapsed - t.timelineEnd; t.Playback && hole > PlaybackGap {
+		if hole := elapsed - t.end(); t.Playback && hole > PlaybackGap {
 			t.start = t.start.Add(-hole)
 		}
 		if elapsed < 0 {
@@ -196,3 +192,6 @@ func clockEnd(ticks uint64, clock uint32) time.Duration {
 	c := uint64(clock)
 	return time.Duration(ticks/c)*time.Second + time.Duration((ticks%c*uint64(time.Second)+c-1)/c)
 }
+
+// end is when the last packet played finished, decoding and presenting.
+func (t *Timeline) end() time.Duration { return max(t.timelineEnd, t.presentEnd) }

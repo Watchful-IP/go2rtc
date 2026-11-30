@@ -148,52 +148,61 @@ func rangeSniff(res *http.Response) (fragmented, ok bool) {
 		return false, false
 	}
 	defer head.Body.Close()
-	if head.StatusCode != http.StatusPartialContent {
+	if head.StatusCode != http.StatusPartialContent || !strings.HasPrefix(head.Header.Get("Content-Range"), "bytes 0-") {
 		return false, false
 	}
 	data, err := io.ReadAll(io.LimitReader(head.Body, 1<<20))
 	if err != nil || len(data) == 0 {
 		return false, false
 	}
-	return sniffFragmented(bufio.NewReaderSize(bytes.NewReader(data), 1<<20)), true
+	// A short answer that ends before a deciding box decides nothing.
+	return sniffBoxes(bufio.NewReaderSize(bytes.NewReader(data), 1<<20))
 }
 
 // sniffFragmented peeks at the top-level boxes without consuming them. A fragmented
 // stream's moov is small and has mvex; a progressive file's moov holds its sample tables,
 // so one too large to peek is progressive. styp, sidx, emsg and prft can lead either.
 func sniffFragmented(r *bufio.Reader) bool {
+	fragmented, _ := sniffBoxes(r)
+	return fragmented
+}
+
+// sniffBoxes also reports whether the boxes it saw decide the question, rather than the
+// data running out first.
+func sniffBoxes(r *bufio.Reader) (fragmented, decided bool) {
 	for off, count := 0, 0; count < 16; count++ {
 		header, err := r.Peek(off + 16)
 		if err != nil && len(header) < off+8 {
-			return false
+			return false, false
 		}
 		size := uint64(binary.BigEndian.Uint32(header[off:]))
 		if size == 1 && len(header) >= off+16 {
 			size = binary.BigEndian.Uint64(header[off+8:])
 		}
 		if size < 8 || size > uint64(r.Size()-off) {
-			return false
+			// Malformed, or a box too large to peek: a progressive file's sample tables.
+			return false, true
 		}
 		switch string(header[off+4 : off+8]) {
 		case "moof":
-			return true
+			return true, true
 		case "mdat":
-			return false
+			return false, true
 		case "moov":
 			data, err := r.Peek(off + int(size))
 			if err != nil {
-				return false
+				return false, false
 			}
 			bs, err := boxes(data, off, off+int(size))
 			if err != nil || len(bs) != 1 {
-				return false
+				return false, true
 			}
 			_, err = child(data, bs[0], "mvex")
-			return err == nil
+			return err == nil, true
 		}
 		off += int(size)
 	}
-	return false
+	return false, false
 }
 
 // OpenFragmented reads the initialization and first fragment before returning, so a
@@ -403,6 +412,19 @@ func (p *FragmentedProducer) next() (Batch, error) {
 				return Batch{}, err
 			}
 			samples, err := p.dem.DemuxAt(data, start-p.origin)
+			// A moof may spread its samples over several mdats (a track in each).
+			for errors.Is(err, errSampleOutsideMdat) {
+				name, size, headerErr := p.header()
+				if headerErr != nil || name != "mdat" || uint64(len(data))+size > maxFragment {
+					break
+				}
+				box, boxErr := p.box(size, maxFragment)
+				if boxErr != nil {
+					return Batch{}, boxErr
+				}
+				data = append(data, box...)
+				samples, err = p.dem.DemuxAt(data, start-p.origin)
+			}
 			if errors.Is(err, errNoSupportedSamples) {
 				// A fragment of a track it cannot play, such as an unsupported audio codec.
 				continue

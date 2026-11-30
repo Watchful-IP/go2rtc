@@ -15,6 +15,7 @@ import (
 var piffTfxd = []byte{0x6d, 0x1d, 0x9b, 0x05, 0x42, 0xd5, 0x44, 0xe6, 0x80, 0xe2, 0x14, 0x1d, 0xaf, 0xf7, 0x57, 0xb2}
 
 var errNoSupportedSamples = errors.New("mp4: no supported samples")
+var errSampleOutsideMdat = errors.New("mp4: sample outside mdat")
 
 type track struct {
 	codec                              *core.Codec
@@ -63,7 +64,19 @@ func (d *Demuxer) Demux(data []byte) ([]Sample, error) { return d.DemuxAt(data, 
 // DemuxAt demuxes a segment that starts offset bytes into its file or stream, for
 // fragments whose tfhd gives an absolute base data offset (ffmpeg's default without
 // default_base_moof, DASH single files).
-func (d *Demuxer) DemuxAt(data []byte, offset uint64) ([]Sample, error) {
+func (d *Demuxer) DemuxAt(data []byte, offset uint64) (out []Sample, err error) {
+	// A segment that fails leaves the tracks' timing as it found it.
+	saved := make(map[uint32]track, len(d.tracks))
+	for id, t := range d.tracks {
+		saved[id] = *t
+	}
+	defer func() {
+		if err != nil {
+			for id, t := range d.tracks {
+				*t = saved[id]
+			}
+		}
+	}()
 	if len(data) > 64<<20 {
 		return nil, errors.New("mp4: segment exceeds size limit")
 	}
@@ -77,7 +90,6 @@ func (d *Demuxer) DemuxAt(data []byte, offset uint64) ([]Sample, error) {
 			mdats = append(mdats, b)
 		}
 	}
-	var out []Sample
 	for _, b := range bs {
 		if b.name != "moof" {
 			continue
@@ -286,7 +298,7 @@ func (d *Demuxer) demuxTrack(data []byte, traf box, moof, implicitBase int64, md
 			index := sort.Search(len(mdats), func(i int) bool { return int64(mdats[i].end) > pos })
 			valid := index < len(mdats) && pos >= int64(mdats[index].payload) && end <= int64(mdats[index].end)
 			if !valid {
-				return nil, 0, errors.New("mp4: sample outside mdat")
+				return nil, 0, errSampleOutsideMdat
 			}
 			if t.codec != nil {
 				sample, err := d.sample(id, t, data[pos:end], ts, dur, cts)
