@@ -5,6 +5,7 @@ import (
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
+	"github.com/AlexxIT/go2rtc/pkg/h264/annexb"
 	"github.com/pion/rtp"
 )
 
@@ -62,13 +63,22 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 		nuType := (data[0] >> 1) & 0x3F
 		//log.Printf("[RTP] codec: %s, nalu: %2d, size: %6d, ts: %10d, pt: %2d, ssrc: %d, seq: %d, %v", track.Codec.Name, nuType, len(packet.Payload), packet.Timestamp, packet.PayloadType, packet.SSRC, packet.SequenceNumber, packet.Marker)
 
+		// Keep the marker local: other consumers receive this same packet.
+		marker := packet.Marker
+
 		// Fix for RtspServer https://github.com/AlexxIT/go2rtc/issues/244
-		if packet.Marker && len(data) < h264.PSMaxSize {
+		if marker && len(data) < h264.PSMaxSize {
 			switch nuType {
 			case NALUTypeVPS, NALUTypeSPS, NALUTypePPS:
-				packet.Marker = false
+				// Keep parameter sets for the next access unit.
+				marker = false
 			case NALUTypePrefixSEI, NALUTypeSuffixSEI:
-				return
+				// Skip a standalone SEI before picture data, but keep one that
+				// ends an access unit (Haima cameras, upstream 7c3afb7b). Dropping
+				// it there loses the marker and merges pictures together.
+				if !hasVCL(buf) {
+					return
+				}
 			}
 		}
 
@@ -152,7 +162,7 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 		}
 
 		// collect all NAL Units for Access Unit
-		if !packet.Marker {
+		if !marker {
 			return
 		}
 
@@ -188,6 +198,23 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 
 		handler(&clone)
 	}
+}
+
+// hasVCL reports whether an AVCC access unit holds picture data. A fragment
+// still being assembled has a zero size prefix but counts by its NAL header.
+func hasVCL(avcc []byte) bool {
+	for len(avcc) > 4 {
+		// VCL NAL unit types are 0..31.
+		if (avcc[4]>>1)&0x3F < 32 {
+			return true
+		}
+		size := 4 + int(binary.BigEndian.Uint32(avcc))
+		if size <= 4 || size > len(avcc) {
+			return false
+		}
+		avcc = avcc[size:]
+	}
+	return false
 }
 
 // isReservedType reports the RSV_VCL and RSV_NVCL ranges of H.265 Table 7-1.
@@ -240,13 +267,19 @@ func SafariPay(mtu uint16, handler core.HandlerFunc) core.HandlerFunc {
 		}
 
 		// protect original packets from modification
-		au := make([]byte, len(packet.Payload))
-		copy(au, packet.Payload)
+		au := annexb.NormalizeAVCC(packet.Payload, h265NaluHeaderSize)
+		if len(au) == 0 {
+			return
+		}
+		au = append([]byte(nil), au...)
 
 		var start byte
 
 		for i := 0; i < len(au); {
-			size := int(binary.BigEndian.Uint32(au[i:])) + 4
+			size := annexb.AVCCNALUSize(au[i:])
+			if size == 0 {
+				return
+			}
 
 			// convert AVC to Annex-B
 			au[i] = 0

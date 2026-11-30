@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +28,43 @@ func naluTypes(avcc []byte) (types []byte) {
 		}
 	}
 	return
+}
+
+func TestDecodeAVCCTruncatedPayload(t *testing.T) {
+	valid := decode("00000002 6588")
+	want := decode("00000001 6588")
+	for _, tail := range [][]byte{
+		{0},
+		{0, 0},
+		{0, 0, 0},
+		{0, 0, 0, 0},
+		{0xFF, 0xFF, 0xFF, 0xFF},
+		{0, 0, 0, 2, 0x41},
+	} {
+		input := append(bytes.Clone(valid), tail...)
+		require.Empty(t, DecodeAVCC(tail, true))
+		require.Equal(t, want, DecodeAVCC(input, true))
+		require.Equal(t, append([]byte(startAUD), want...), DecodeAVCCWithAUD(input))
+		require.Equal(t, append(bytes.Clone(valid), tail...), input)
+		require.Equal(t, want, DecodeAVCC(input, false))
+		require.Equal(t, want, input[:len(want)])
+	}
+}
+
+func TestDecodeAVCCSkipsEmptyNALU(t *testing.T) {
+	input := decode("00000000 00000002 2601 00000000 00000002 0201")
+	want := decode("00000001 2601 00000001 0201")
+	require.Equal(t, want, DecodeAVCC(input, true))
+	require.Equal(t, append([]byte(startAUD), want...), DecodeAVCCWithAUD(input))
+	require.Equal(t, want, DecodeAVCC(input, false))
+}
+
+func TestDecodeAVCCManyEmptyNALUs(t *testing.T) {
+	// Skipping empty units must stay linear in the payload size.
+	input := append(make([]byte, 4<<20), decode("00000002 2601")...)
+	start := time.Now()
+	require.Equal(t, decode("00000001 2601"), DecodeAVCC(input, false))
+	require.Less(t, time.Since(start), time.Second)
 }
 
 func TestFFmpegH264(t *testing.T) {
