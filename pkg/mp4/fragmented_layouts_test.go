@@ -287,6 +287,21 @@ func TestFragmentedLayoutsAgainstFFprobe(t *testing.T) {
 		p := openStream(t, data, true)
 		require.Equal(t, core.CodecMP3, p.Medias[0].Codecs[0].Name)
 	})
+	t.Run("progressive MOV with MP3 keeps its video", func(t *testing.T) {
+		// libmp3lame's priming edit trims its start, which the file reader cannot play.
+		path := filepath.Join(t.TempDir(), "mp3.mov")
+		out, err := exec.Command(ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+			"-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-c:a", "libmp3lame", "-f", "mov", path).CombinedOutput()
+		if err != nil {
+			t.Skipf("this ffmpeg cannot write it: %s", out)
+		}
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		p, err := OpenFile(bytes.NewReader(data), int64(len(data)))
+		require.NoError(t, err)
+		defer p.Stop()
+		require.Equal(t, core.CodecH264, p.Medias[0].Codecs[0].Name)
+	})
 	t.Run("unsupported video is refused, not dropped", func(t *testing.T) {
 		for _, codec := range []string{"mpeg4", "mjpeg"} {
 			path := filepath.Join(t.TempDir(), codec+".mp4")

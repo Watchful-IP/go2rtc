@@ -669,7 +669,7 @@ func (p *FragmentedProducer) Start() (err error) {
 // overlap merges into a live batch the fragments after it that start before it ends: a
 // stream with a track per moof (Smooth Streaming, Nx Witness) would otherwise pace a whole
 // video fragment before releasing the audio beside it. It waits a quarter second at most
-// for each, so a silent track holds nothing back, and returns what did not belong.
+// in all, so a silent track holds nothing back, and returns what did not belong.
 func (p *FragmentedProducer) overlap(b *Batch) *fragmentResult {
 	ids := make(map[uint32]bool)
 	for _, s := range b.Samples {
@@ -680,16 +680,16 @@ func (p *FragmentedProducer) overlap(b *Batch) *fragmentResult {
 		return nil
 	}
 	end := latest(b.Samples)
+	// A quarter second for all of them together, not each.
+	wait := time.NewTimer(250 * time.Millisecond)
+	defer wait.Stop()
 	for i := 0; i < 4; i++ {
-		wait := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-wait.C:
 			return nil
 		case <-p.ctx.Done():
-			wait.Stop()
 			return nil
 		case result := <-p.batches:
-			wait.Stop()
 			if result.err != nil || result.batch.Discontinuity || earliest(result.batch.Samples) >= end {
 				return &result
 			}

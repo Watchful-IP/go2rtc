@@ -54,6 +54,12 @@ func fileTracks(data []byte, dem *Demuxer, extents []fileExtent) (tracks []*file
 		}
 		lead, err := editLead(trak, movie.Mvhd.Timescale, samples, conf.scale)
 		if err != nil {
+			if conf.codec.Name == core.CodecMP3 {
+				// An MP3 priming edit trims its start, which the file reader cannot play;
+				// the track is left out, as it was before MP3 was read, and the video plays.
+				total -= len(samples)
+				continue
+			}
 			return nil, err
 		}
 		for i := range samples {

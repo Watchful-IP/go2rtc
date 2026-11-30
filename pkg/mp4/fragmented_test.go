@@ -3,6 +3,7 @@ package mp4
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -1209,4 +1210,28 @@ func TestOverlappingSamplesAreBoundedByWork(t *testing.T) {
 	}
 	_, err := d.Demux(append(moof, atom("mdat", nal)...))
 	require.ErrorContains(t, err, "size limit")
+}
+
+func TestLiveMergeWaitsAQuarterSecondInAll(t *testing.T) {
+	// A second of video, then short audio fragments arriving 180 ms apart, each overlapping.
+	sample := func(track uint32, at uint64) Sample {
+		return Sample{TrackID: track, Packet: &core.Packet{}, DecodeTime: at, Duration: 4800, TimeScale: 48000}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := &FragmentedProducer{tracks: 2, batches: make(chan fragmentResult), ctx: ctx}
+	go func() {
+		for i := uint64(0); i < 4; i++ {
+			time.Sleep(180 * time.Millisecond)
+			select {
+			case p.batches <- fragmentResult{batch: Batch{Samples: []Sample{sample(2, i*4800)}}}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	b := Batch{Samples: []Sample{sample(1, 0), sample(1, 43200)}}
+	started := time.Now()
+	p.overlap(&b)
+	require.Less(t, time.Since(started), 350*time.Millisecond)
 }
