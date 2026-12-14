@@ -229,7 +229,9 @@ func editLead(trak *ff.TrakBox, movieScale uint32, samples []fileSample, scale u
 	}
 	expected, ok := rescaleTime(end, scale, movieScale)
 	actual := es[0].SegmentDuration
-	if !ok || actual < expected || actual-expected > 1 {
+	// One tick either way trims nothing: muxers round differently, and FFmpeg gives a last
+	// sample of unknown duration one tick in stts that its edit leaves out.
+	if !ok || actual+1 < expected || actual > expected+1 {
 		return 0, errors.New("mp4: edit duration does not cover the full track")
 	}
 	if lead/uint64(movieScale) > 24*60*60 {
