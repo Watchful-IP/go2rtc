@@ -5,6 +5,7 @@ import (
 	"io"
 	"testing"
 
+	"github.com/AlexxIT/go2rtc/pkg/core"
 	ff "github.com/Eyevinn/mp4ff/mp4"
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +94,25 @@ func TestProgressiveEditDuration(t *testing.T) {
 			require.Zero(t, p.tracks[0].samples[0].timing.DecodeTime)
 		})
 	}
+}
+
+// One tick of a slow movie clock spans many samples, so an edit that short would trim them.
+func TestProgressiveShortEditReachesLastSample(t *testing.T) {
+	const scale = 90000
+	samples := make([]fileSample, 30) // 3 s at 10 fps
+	for i := range samples {
+		samples[i].timing = core.SampleTiming{DecodeTime: uint64(i) * scale / 10, Duration: scale / 10}
+	}
+	lead := func(movieScale uint32, duration uint64) error {
+		elst := &ff.ElstBox{Entries: []ff.ElstEntry{{SegmentDuration: duration, MediaRateInteger: 1}}}
+		trak := &ff.TrakBox{Edts: &ff.EdtsBox{Elst: []*ff.ElstBox{elst}}}
+		_, err := editLead(trak, movieScale, samples, scale)
+		return err
+	}
+	require.NoError(t, lead(1, 3))
+	require.Error(t, lead(1, 2), "cuts the last second")
+	require.NoError(t, lead(10, 29), "ends as the last sample starts")
+	require.NoError(t, lead(1000, 2999))
 }
 
 func TestProgressiveCo64(t *testing.T) {
