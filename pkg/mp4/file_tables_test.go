@@ -5,6 +5,7 @@ import (
 	"io"
 	"testing"
 
+	"github.com/AlexxIT/go2rtc/pkg/core"
 	ff "github.com/Eyevinn/mp4ff/mp4"
 	"github.com/stretchr/testify/require"
 )
@@ -51,6 +52,67 @@ func TestProgressiveRejectsInvalidTables(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+// FFmpeg gives a last sample of unknown duration one tick in stts but leaves that tick out
+// of the edit, so a Milesight camera's SD card clips have an edit 1 ms short of the track.
+func TestProgressiveEditDuration(t *testing.T) {
+	for name, tc := range map[string]struct {
+		off int64
+		ok  bool
+	}{
+		"exact":           {0, true},
+		"one tick short":  {-1, true},
+		"one tick long":   {1, true},
+		"two ticks short": {-2, false},
+		"two ticks long":  {2, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var samples int
+			data := changeIndex(t, func(m *ff.MoovBox) {
+				tr := m.Traks[0]
+				stts := tr.Mdia.Minf.Stbl.Stts
+				var end uint64
+				for i, n := range stts.SampleCount {
+					samples += int(n)
+					end += uint64(n) * uint64(stts.SampleTimeDelta[i])
+				}
+				full, ok := rescaleTime(end, tr.Mdia.Mdhd.Timescale, m.Mvhd.Timescale)
+				require.True(t, ok)
+				e := &ff.EdtsBox{}
+				e.AddChild(&ff.ElstBox{Entries: []ff.ElstEntry{{SegmentDuration: uint64(int64(full) + tc.off), MediaRateInteger: 1}}})
+				tr.AddChild(e)
+			})
+			p, err := OpenFile(bytes.NewReader(data), int64(len(data)))
+			if !tc.ok {
+				require.ErrorContains(t, err, "edit duration does not cover the full track")
+				return
+			}
+			require.NoError(t, err)
+			defer p.Stop()
+			require.Len(t, p.tracks[0].samples, samples, "every sample plays")
+			require.Zero(t, p.tracks[0].samples[0].timing.DecodeTime)
+		})
+	}
+}
+
+// One tick of a slow movie clock spans many samples, so an edit that short would trim them.
+func TestProgressiveShortEditReachesLastSample(t *testing.T) {
+	const scale = 90000
+	samples := make([]fileSample, 30) // 3 s at 10 fps
+	for i := range samples {
+		samples[i].timing = core.SampleTiming{DecodeTime: uint64(i) * scale / 10, Duration: scale / 10}
+	}
+	lead := func(movieScale uint32, duration uint64) error {
+		elst := &ff.ElstBox{Entries: []ff.ElstEntry{{SegmentDuration: duration, MediaRateInteger: 1}}}
+		trak := &ff.TrakBox{Edts: &ff.EdtsBox{Elst: []*ff.ElstBox{elst}}}
+		_, err := editLead(trak, movieScale, samples, scale)
+		return err
+	}
+	require.NoError(t, lead(1, 3))
+	require.Error(t, lead(1, 2), "cuts the last second")
+	require.NoError(t, lead(10, 29), "ends as the last sample starts")
+	require.NoError(t, lead(1000, 2999))
 }
 
 func TestProgressiveCo64(t *testing.T) {
