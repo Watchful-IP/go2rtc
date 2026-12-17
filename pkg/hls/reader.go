@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/tcp"
 )
 
 const maxPlaylistSize = 2 << 20
@@ -56,7 +57,7 @@ func newReader(req *http.Request, body io.ReadCloser, playback bool) (*reader, e
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(req.Context())
-	r := &reader{client: &http.Client{Timeout: core.ConnDialTimeout, CheckRedirect: checkRedirect}, request: req.Clone(ctx), ctx: ctx, cancel: cancel, lastTime: time.Now(), playback: playback}
+	r := &reader{client: &http.Client{Transport: tcp.Transport(), Timeout: core.ConnDialTimeout, CheckRedirect: checkRedirect}, request: req.Clone(ctx), ctx: ctx, cancel: cancel, lastTime: time.Now(), playback: playback}
 	for depth := 0; depth < 5; depth++ {
 		p, err := parsePlaylist(data, r.request.URL)
 		if err != nil {
@@ -302,8 +303,8 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("hls: too many redirects")
 	}
-	previous := via[len(via)-1].URL
-	if req.URL.Scheme != previous.Scheme || req.URL.Host != previous.Host {
+	origin := via[0].URL
+	if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
 		headers := make(http.Header)
 		for _, name := range []string{"Range", "Accept-Encoding"} {
 			if value := req.Header.Get(name); value != "" {

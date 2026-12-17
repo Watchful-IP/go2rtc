@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/tcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -262,4 +265,60 @@ func TestReaderPlaybackSkipsGaps(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "02", string(b))
 	require.EqualValues(t, 2, fetched.Load(), "a gap has nothing to fetch")
+}
+
+func TestReaderHttpxSameOriginSegmentsAndCrossOriginIsolation(t *testing.T) {
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "cross")
+	}))
+	t.Cleanup(other.Close)
+	otherURL, err := url.Parse(other.URL)
+	require.NoError(t, err)
+	_, otherPort, err := net.SplitHostPort(otherURL.Host)
+	require.NoError(t, err)
+
+	primary := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same.m3u8":
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST")
+		case "/seg.ts":
+			_, _ = io.WriteString(w, "same-seg")
+		case "/cross.m3u8":
+			_, _ = io.WriteString(w, fmt.Sprintf("#EXTM3U\n#EXTINF:1,\nhttps://localhost:%s/seg.ts\n#EXT-X-ENDLIST", otherPort))
+		case "/cross-ip.m3u8":
+			_, _ = io.WriteString(w, fmt.Sprintf("#EXTM3U\n#EXTINF:1,\n%s/seg.ts\n#EXT-X-ENDLIST", other.URL))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(primary.Close)
+	primaryURL, err := url.Parse(primary.URL)
+	require.NoError(t, err)
+	_, primaryPort, err := net.SplitHostPort(primaryURL.Host)
+	require.NoError(t, err)
+
+	// Same-origin HLS segments inherit httpx skip-verify from the playlist request.
+	req, err := http.NewRequest("GET", fmt.Sprintf("httpx://localhost:%s/same.m3u8", primaryPort), nil)
+	require.NoError(t, err)
+	res, err := tcp.Do(req)
+	require.NoError(t, err)
+	rd, err := newReader(res.Request, res.Body, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rd.Close() })
+	b, err := io.ReadAll(rd)
+	require.NoError(t, err)
+	require.Equal(t, "same-seg", string(b))
+
+	// Cross-origin hostname and cross-origin IP self-signed segments MUST fail TLS verification.
+	for _, path := range []string{"/cross.m3u8", "/cross-ip.m3u8"} {
+		reqCross, err := http.NewRequest("GET", fmt.Sprintf("httpx://localhost:%s%s", primaryPort, path), nil)
+		require.NoError(t, err)
+		resCross, err := tcp.Do(reqCross)
+		require.NoError(t, err)
+		rdCross, err := newReader(resCross.Request, resCross.Body, false)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rdCross.Close() })
+		_, err = io.ReadAll(rdCross)
+		require.Error(t, err, path)
+	}
 }

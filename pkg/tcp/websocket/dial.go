@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -41,15 +42,34 @@ func Dial(address string) (net.Conn, error) {
 	}
 
 	if res.StatusCode != http.StatusSwitchingProtocols {
+		tcp.Close(res)
 		return nil, errors.New("wrong status: " + res.Status)
 	}
 
 	if res.Header.Get("Sec-Websocket-Accept") != accept {
+		tcp.Close(res)
 		return nil, errors.New("wrong websocket accept")
 	}
 
-	return NewClient(*pconn), nil
+	rwc, ok := res.Body.(io.ReadWriteCloser)
+	if !ok || *pconn == nil {
+		tcp.Close(res)
+		return nil, errors.New("websocket: missing upgraded connection")
+	}
+	return NewClient(&upgradedConn{Conn: *pconn, rwc: rwc}), nil
 }
+
+// upgradedConn routes WebSocket I/O through Go's upgraded response body so
+// buffered post-101 bytes and proxied TLS tunnels work cleanly while keeping
+// net.Conn metadata and deadlines from the underlying connection.
+type upgradedConn struct {
+	net.Conn
+	rwc io.ReadWriteCloser
+}
+
+func (c *upgradedConn) Read(p []byte) (int, error)  { return c.rwc.Read(p) }
+func (c *upgradedConn) Write(p []byte) (int, error) { return c.rwc.Write(p) }
+func (c *upgradedConn) Close() error                { return c.rwc.Close() }
 
 func GetKeyAccept() (key, accept string) {
 	b := make([]byte, 16)

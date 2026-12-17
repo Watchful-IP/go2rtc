@@ -63,10 +63,11 @@ var defaults = map[string]string{
 	"timeout": "5",
 
 	// inputs
-	"file":     "-re -i {input}",
-	"http":     "-fflags nobuffer -flags low_delay -i {input}",
-	"rtsp":     "-fflags nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i {input}",
-	"rtsp/udp": "-fflags nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -i {input}",
+	"file":          "-re -i {input}",
+	"http":          "-fflags nobuffer -flags low_delay -i {input}",
+	"http/playback": "-i {input}",
+	"rtsp":          "-fflags nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_flags prefer_tcp -i {input}",
+	"rtsp/udp":      "-fflags nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -i {input}",
 
 	// output
 	"output":       "-user_agent ffmpeg/go2rtc -rtsp_transport tcp -f rtsp {output}",
@@ -203,7 +204,13 @@ func parseArgs(s string) *ffmpeg.Args {
 	//   3. Input as FFmpeg device (local USB camera)
 	if i := strings.Index(s, "://"); i > 0 {
 		switch s[:i] {
-		case "http", "https", "rtmp":
+		case "http", "https":
+			if query.Has("playback") {
+				args.Input = inputTemplate("http/playback", s, query)
+			} else {
+				args.Input = inputTemplate("http", s, query)
+			}
+		case "rtmp":
 			args.Input = inputTemplate("http", s, query)
 		case "rtsp", "rtsps":
 			// https://ffmpeg.org/ffmpeg-protocols.html#rtsp
