@@ -166,7 +166,9 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 			return
 		}
 
-		buf = filterSEI(buf)
+		// Some Dahua cameras send all slices of a picture as one NAL unit,
+		// separated by 00 00 00 01. VideoToolbox in Firefox rejects that.
+		buf = filterSEI(annexb.SplitAVCC(buf))
 		if len(buf) == 0 {
 			return
 		}

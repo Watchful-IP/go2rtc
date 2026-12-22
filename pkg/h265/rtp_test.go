@@ -88,3 +88,41 @@ func TestRTPDepayAggregationPacketMalformed(t *testing.T) {
 	require.Len(t, got, 1)
 	require.Equal(t, []byte{NALUTypeIFrame}, Types(got[0].Payload))
 }
+
+// Dahua IPC-HDW3849H with H.265 tiles: one fragmented NAL unit carries every
+// slice of the picture, separated by start codes.
+func TestRTPDepaySplitsSlicesPackedInOneNALU(t *testing.T) {
+	var got []*rtp.Packet
+	depay := RTPDepay(&core.Codec{}, func(packet *rtp.Packet) {
+		clone := *packet
+		clone.Payload = append([]byte(nil), packet.Payload...)
+		got = append(got, &clone)
+	})
+
+	first := []byte{NALUTypeIFrame << 1, 0x01, 0xA1, 0xA2}
+	second := []byte{NALUTypeIFrame << 1, 0x01, 0x21, 0x22, 0x23}
+	third := []byte{NALUTypeIFrame << 1, 0x01, 0x31}
+	body := append([]byte(nil), first[2:]...)
+	for _, slice := range [][]byte{second, third} {
+		body = append(append(body, 0, 0, 0, 1), slice...)
+	}
+	// The second start code straddles two packets.
+	cut := len(first) - 2 + 4 + len(second) + 2
+	fu := []byte{NALUTypeFU << 1, 0x01}
+	depay(&rtp.Packet{
+		Header:  rtp.Header{SequenceNumber: 1},
+		Payload: append(append(fu[:2:2], 0x80|NALUTypeIFrame), body[:cut]...),
+	})
+	depay(&rtp.Packet{
+		Header:  rtp.Header{SequenceNumber: 2, Marker: true},
+		Payload: append(append(fu[:2:2], 0x40|NALUTypeIFrame), body[cut:]...),
+	})
+
+	require.Len(t, got, 1)
+	var want []byte
+	for _, slice := range [][]byte{first, second, third} {
+		want = binary.BigEndian.AppendUint32(want, uint32(len(slice)))
+		want = append(want, slice...)
+	}
+	require.Equal(t, want, got[0].Payload)
+}
