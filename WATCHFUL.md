@@ -48,6 +48,7 @@ Remote naming below: `upstream` = AlexxIT/go2rtc, `origin` = Watchful-IP/go2rtc.
 | streams: `Play` stops the source it could not hand on | fork-only; upstream candidate | `POST /api/streams?dst=…` (two-way audio, TTS) opened its source, then returned `can't find consumer` without stopping it when no destination matched, leaving the source's connection (and a fragmented MP4 reader's goroutine) open; a source that failed to open likewise left the destination it had dialled open |
 | tcp, hls: isolate verified and `httpx` TLS pools, preserve SNI and handshake timeouts | fork-only | Verified `https://` and verification-skipped (`httpx://` / IP) requests previously shared one unsynchronized `http.Transport`, could leak skip-verify across cross-origin redirects, omitted SNI, lacked context-bound TLS handshake timeouts, and `pkg/hls` created a separate client that failed self-signed `httpx://` segments |
 | ffmpeg: select `http/playback` input template for `#playback` HTTP sources | fork-only | Live `ffmpeg.http` templates carry `-re` and `-fflags nobuffer` for live HLS pacing, which throttled recorded `ffmpeg:http(s)://...#playback` sources to 1x real time; `#playback` now selects `http/playback` (`-i {input}`) unless `#input=` overrides it |
+| h265: split slices packed into one NAL unit | fork-only; upstream candidate | Dahua cameras send every slice of a picture in one unit with `00 00 00 01` between them. Forwarded under one length prefix, it failed on the first frame in Firefox on macOS (`MEDIA_ERR_DECODE`, VideoToolbox -12909) |
 
 ## Adding a patch
 
