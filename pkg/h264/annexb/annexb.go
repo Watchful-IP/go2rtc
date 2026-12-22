@@ -7,6 +7,9 @@ import (
 )
 
 const StartCode = "\x00\x00\x00\x01"
+
+var startCode3 = []byte{0, 0, 1}
+
 const startAUD = StartCode + "\x09\xF0"
 const startAUDstart = startAUD + StartCode
 
@@ -208,4 +211,39 @@ func FixAnnexBInAVCC(b []byte) []byte {
 	}
 
 	return b
+}
+
+// SplitAVCC gives every NAL unit its own length prefix when a camera has packed
+// several into one, separated by start codes. Emulation prevention keeps
+// 00 00 01 out of a valid NAL unit, so intact data is returned as is.
+func SplitAVCC(avcc []byte) []byte {
+	var out []byte
+	done := 0 // input already copied to out
+	for i := 0; i+4 <= len(avcc); {
+		end := i + 4 + int(binary.BigEndian.Uint32(avcc[i:]))
+		if end > len(avcc) {
+			break
+		}
+		if nalu := avcc[i+4 : end]; bytes.Contains(nalu, startCode3) {
+			if out == nil {
+				out = make([]byte, 0, len(avcc)+64)
+			}
+			out = append(out, avcc[done:i]...)
+			for len(nalu) > 0 {
+				part, rest, _ := bytes.Cut(nalu, startCode3)
+				nalu = rest
+				// drop the leading zero of a 4-byte start code
+				if part = bytes.TrimRight(part, "\x00"); len(part) > 0 {
+					out = binary.BigEndian.AppendUint32(out, uint32(len(part)))
+					out = append(out, part...)
+				}
+			}
+			done = end
+		}
+		i = end
+	}
+	if out == nil {
+		return avcc
+	}
+	return append(out, avcc[done:]...)
 }

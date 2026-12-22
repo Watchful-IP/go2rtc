@@ -133,3 +133,48 @@ func TestUSB(t *testing.T) {
 	n = naluTypes(b)
 	require.Equal(t, []byte{0x41}, n)
 }
+
+func avcc(nalus ...[]byte) (b []byte) {
+	for _, nalu := range nalus {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(nalu)))
+		b = append(b, nalu...)
+	}
+	return
+}
+
+func TestSplitAVCC(t *testing.T) {
+	a := []byte{0x26, 1, 0xAA, 0, 0, 3, 1}
+	b := []byte{0x26, 1, 0xBB, 0xBB}
+	c := []byte{0x02, 1, 0xCC}
+	join := func(sep string, nalus ...[]byte) []byte { return bytes.Join(nalus, []byte(sep)) }
+
+	tests := map[string]struct{ in, want []byte }{
+		"4-byte start codes":   {avcc(join("\x00\x00\x00\x01", a, b, c)), avcc(a, b, c)},
+		"3-byte start codes":   {avcc(join("\x00\x00\x01", a, b, c)), avcc(a, b, c)},
+		"between intact units": {avcc(c, join("\x00\x00\x00\x01", a, b), c), avcc(c, a, b, c)},
+		"trailing start code":  {avcc(append(bytes.Clone(a), 0, 0, 0, 1)), avcc(a)},
+		"truncated tail kept":  {append(avcc(join("\x00\x00\x01", a, b)), 0, 0, 1, 0, 9), append(avcc(a, b), 0, 0, 1, 0, 9)},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, test.want, SplitAVCC(test.in))
+		})
+	}
+}
+
+func TestSplitAVCCLeavesIntactDataAlone(t *testing.T) {
+	// A 256..511 byte unit has 00 00 01 in its length prefix.
+	in := avcc(bytes.Repeat([]byte{0x26}, 300), bytes.Repeat([]byte{0x02}, 256))
+	out := SplitAVCC(in)
+	require.Equal(t, in, out)
+	require.Same(t, &in[0], &out[0])
+	require.Empty(t, SplitAVCC(nil))
+}
+
+func BenchmarkSplitAVCCIntact(b *testing.B) {
+	in := avcc(bytes.Repeat([]byte{0x26, 0, 0, 3, 0x91, 0x5C, 0, 0x7F}, 40_000))
+	b.SetBytes(int64(len(in)))
+	for b.Loop() {
+		SplitAVCC(in)
+	}
+}
