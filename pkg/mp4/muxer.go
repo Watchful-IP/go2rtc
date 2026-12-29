@@ -15,6 +15,7 @@ type Muxer struct {
 	index       uint32
 	dts         []uint64
 	pts         []uint32
+	started     []bool
 	codecs      []*core.Codec
 	timingEpoch uint64
 	timingClock uint32
@@ -23,6 +24,8 @@ type Muxer struct {
 	jpeg        []jpegClock
 	now         func() time.Duration // monotonic; nil uses the process clock
 }
+
+const longestVideoGapSeconds = 10
 
 type jpegClock struct {
 	seen     bool
@@ -35,6 +38,7 @@ var processStart = time.Now()
 func (m *Muxer) AddTrack(codec *core.Codec) {
 	m.dts = append(m.dts, 0)
 	m.pts = append(m.pts, 0)
+	m.started = append(m.started, false)
 	m.codecs = append(m.codecs, codec)
 	m.jpeg = append(m.jpeg, jpegClock{})
 }
@@ -136,6 +140,7 @@ func (m *Muxer) Reset() {
 	for i := range m.dts {
 		m.dts[i] = 0
 		m.pts[i] = 0
+		m.started[i] = false
 		m.jpeg[i] = jpegClock{}
 	}
 }
@@ -152,6 +157,12 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	timing, timed := core.GetSampleTiming(packet)
 	duration := packet.Timestamp - m.pts[trackID]
 	m.pts[trackID] = packet.Timestamp
+
+	longestGap := codec.ClockRate
+	if m.started[trackID] && codec.Kind() == core.KindVideo {
+		longestGap *= longestVideoGapSeconds
+	}
+	m.started[trackID] = true
 
 	// flags important for Apple Finder video preview
 	var flags uint32
@@ -177,7 +188,7 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	}
 
 	// minumum duration important for MSE in Apple Safari
-	if duration == 0 || duration > codec.ClockRate {
+	if duration == 0 || duration > longestGap {
 		duration = codec.ClockRate/1000 + 1
 		m.pts[trackID] += duration
 	}
@@ -234,8 +245,8 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 }
 
 // jpegPayload places each JPEG on its source clock: go2rtc's receive time for multipart
-// JPEG, the camera's RTP clock for RTP JPEG. Unlike the generic path, gaps longer than a
-// second are kept rather than collapsed, and a frame starts when it arrived.
+// JPEG, the camera's RTP clock for RTP JPEG. Unlike the generic path, a gap of any length
+// is kept rather than collapsed, and a frame starts when it arrived.
 func (m *Muxer) jpegPayload(trackID byte, packet *rtp.Packet) []byte {
 	codec := m.codecs[trackID]
 	clock := &m.jpeg[trackID]
