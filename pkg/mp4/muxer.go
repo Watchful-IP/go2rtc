@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"encoding/hex"
+	"slices"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -23,6 +24,8 @@ type Muxer struct {
 	jpeg        []jpegClock
 	now         func() time.Duration // monotonic; nil uses the process clock
 }
+
+const longestVideoGapSeconds = 10
 
 type jpegClock struct {
 	seen     bool
@@ -177,7 +180,7 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	}
 
 	// minumum duration important for MSE in Apple Safari
-	if duration == 0 || duration > codec.ClockRate {
+	if duration == 0 || duration > m.longestGap(trackID) {
 		duration = codec.ClockRate/1000 + 1
 		m.pts[trackID] += duration
 	}
@@ -233,9 +236,19 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	return mv.Bytes()
 }
 
+func (m *Muxer) longestGap(trackID byte) uint32 {
+	codec := m.codecs[trackID]
+	firstFrame := m.dts[trackID] == 0
+	hasSound := slices.ContainsFunc(m.codecs, (*core.Codec).IsAudio)
+	if codec.IsVideo() && !firstFrame && !hasSound {
+		return codec.ClockRate * longestVideoGapSeconds
+	}
+	return codec.ClockRate
+}
+
 // jpegPayload places each JPEG on its source clock: go2rtc's receive time for multipart
-// JPEG, the camera's RTP clock for RTP JPEG. Unlike the generic path, gaps longer than a
-// second are kept rather than collapsed, and a frame starts when it arrived.
+// JPEG, the camera's RTP clock for RTP JPEG. Unlike the generic path, a gap of any length
+// is kept rather than collapsed, and a frame starts when it arrived.
 func (m *Muxer) jpegPayload(trackID byte, packet *rtp.Packet) []byte {
 	codec := m.codecs[trackID]
 	clock := &m.jpeg[trackID]
