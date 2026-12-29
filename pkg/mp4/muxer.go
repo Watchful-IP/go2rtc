@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"encoding/hex"
+	"slices"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -15,7 +16,6 @@ type Muxer struct {
 	index       uint32
 	dts         []uint64
 	pts         []uint32
-	started     []bool
 	codecs      []*core.Codec
 	timingEpoch uint64
 	timingClock uint32
@@ -38,7 +38,6 @@ var processStart = time.Now()
 func (m *Muxer) AddTrack(codec *core.Codec) {
 	m.dts = append(m.dts, 0)
 	m.pts = append(m.pts, 0)
-	m.started = append(m.started, false)
 	m.codecs = append(m.codecs, codec)
 	m.jpeg = append(m.jpeg, jpegClock{})
 }
@@ -140,7 +139,6 @@ func (m *Muxer) Reset() {
 	for i := range m.dts {
 		m.dts[i] = 0
 		m.pts[i] = 0
-		m.started[i] = false
 		m.jpeg[i] = jpegClock{}
 	}
 }
@@ -157,12 +155,6 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	timing, timed := core.GetSampleTiming(packet)
 	duration := packet.Timestamp - m.pts[trackID]
 	m.pts[trackID] = packet.Timestamp
-
-	longestGap := codec.ClockRate
-	if m.started[trackID] && codec.Kind() == core.KindVideo {
-		longestGap *= longestVideoGapSeconds
-	}
-	m.started[trackID] = true
 
 	// flags important for Apple Finder video preview
 	var flags uint32
@@ -188,7 +180,7 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	}
 
 	// minumum duration important for MSE in Apple Safari
-	if duration == 0 || duration > longestGap {
+	if duration == 0 || duration > m.longestGap(trackID) {
 		duration = codec.ClockRate/1000 + 1
 		m.pts[trackID] += duration
 	}
@@ -242,6 +234,16 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	m.dts[trackID] = decodeTime + uint64(duration)
 
 	return mv.Bytes()
+}
+
+func (m *Muxer) longestGap(trackID byte) uint32 {
+	codec := m.codecs[trackID]
+	firstFrame := m.dts[trackID] == 0
+	hasSound := slices.ContainsFunc(m.codecs, (*core.Codec).IsAudio)
+	if codec.IsVideo() && !firstFrame && !hasSound {
+		return codec.ClockRate * longestVideoGapSeconds
+	}
+	return codec.ClockRate
 }
 
 // jpegPayload places each JPEG on its source clock: go2rtc's receive time for multipart

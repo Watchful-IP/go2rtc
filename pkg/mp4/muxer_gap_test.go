@@ -77,3 +77,32 @@ func TestAnAudioGapIsStillClosed(t *testing.T) {
 	_, end := muxedTimes(t, &core.Codec{Name: core.CodecPCMA, ClockRate: 8000}, 1<<31, 160, 3*8000, 160)
 	require.InDelta(t, 320, end, 30)
 }
+
+func TestAPauseLeavesSoundAndPictureTogether(t *testing.T) {
+	for name, tracks := range map[string][]*core.Codec{
+		"video first": {video(core.CodecH264), {Name: core.CodecAAC, ClockRate: 16000}},
+		"sound first": {{Name: core.CodecAAC, ClockRate: 16000}, video(core.CodecH264)},
+	} {
+		m := &Muxer{}
+		for _, codec := range tracks {
+			m.AddTrack(codec)
+		}
+		play := func(from, to float64) {
+			for i, codec := range tracks {
+				step := 0.04
+				if codec.IsAudio() {
+					step = 0.064
+				}
+				for at := from; at < to; at += step {
+					stamp := 1<<30 + uint32(at*float64(codec.ClockRate))
+					m.GetPayload(byte(i), &rtp.Packet{Header: rtp.Header{Timestamp: stamp}, Payload: []byte{0, 0, 0, 1, 0x65}})
+				}
+			}
+		}
+		play(0, 10)
+		play(14, 24)
+		first := float64(m.dts[0]) / float64(tracks[0].ClockRate)
+		second := float64(m.dts[1]) / float64(tracks[1].ClockRate)
+		require.InDelta(t, first, second, 0.2, name)
+	}
+}
