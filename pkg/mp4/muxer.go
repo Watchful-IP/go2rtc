@@ -16,6 +16,7 @@ type Muxer struct {
 	index       uint32
 	dts         []uint64
 	pts         []uint32
+	arrived     []time.Duration
 	codecs      []*core.Codec
 	timingEpoch uint64
 	timingClock uint32
@@ -38,6 +39,7 @@ var processStart = time.Now()
 func (m *Muxer) AddTrack(codec *core.Codec) {
 	m.dts = append(m.dts, 0)
 	m.pts = append(m.pts, 0)
+	m.arrived = append(m.arrived, 0)
 	m.codecs = append(m.codecs, codec)
 	m.jpeg = append(m.jpeg, jpegClock{})
 }
@@ -139,6 +141,7 @@ func (m *Muxer) Reset() {
 	for i := range m.dts {
 		m.dts[i] = 0
 		m.pts[i] = 0
+		m.arrived[i] = 0
 		m.jpeg[i] = jpegClock{}
 	}
 }
@@ -155,6 +158,9 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 	timing, timed := core.GetSampleTiming(packet)
 	duration := packet.Timestamp - m.pts[trackID]
 	m.pts[trackID] = packet.Timestamp
+	now := m.elapsed()
+	waited := now - m.arrived[trackID]
+	m.arrived[trackID] = now
 
 	// flags important for Apple Finder video preview
 	var flags uint32
@@ -181,8 +187,12 @@ func (m *Muxer) GetPayload(trackID byte, packet *rtp.Packet) []byte {
 
 	// minumum duration important for MSE in Apple Safari
 	if duration == 0 || duration > m.longestGap(trackID) {
-		duration = codec.ClockRate/1000 + 1
-		m.pts[trackID] += duration
+		if measured, ok := m.measuredGap(trackID, waited); ok {
+			duration = measured
+		} else {
+			duration = codec.ClockRate/1000 + 1
+			m.pts[trackID] += duration
+		}
 	}
 
 	decodeTime := m.dts[trackID]
@@ -246,6 +256,32 @@ func (m *Muxer) longestGap(trackID byte) uint32 {
 	return codec.ClockRate
 }
 
+// shortestMeasuredGap is long enough that network jitter and reordered pictures, which
+// also step the source clock backwards, never count as a slow camera.
+const shortestMeasuredGap = time.Second / 2
+
+// measuredGap is how long the muxer waited for a picture whose own timestamp is unusable.
+// A Dahua camera set to 1 fps gave no usable step on any picture, and without this each
+// second of footage collapses to a millisecond.
+func (m *Muxer) measuredGap(trackID byte, waited time.Duration) (uint32, bool) {
+	codec := m.codecs[trackID]
+	if !codec.IsVideo() || m.dts[trackID] == 0 || waited < shortestMeasuredGap {
+		return 0, false
+	}
+	gap := uint64(waited) * uint64(codec.ClockRate) / uint64(time.Second)
+	if gap > uint64(m.longestGap(trackID)) {
+		return 0, false
+	}
+	return uint32(gap), true
+}
+
+func (m *Muxer) elapsed() time.Duration {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Since(processStart)
+}
+
 // jpegPayload places each JPEG on its source clock: go2rtc's receive time for multipart
 // JPEG, the camera's RTP clock for RTP JPEG. Unlike the generic path, a gap of any length
 // is kept rather than collapsed, and a frame starts when it arrived.
@@ -253,10 +289,7 @@ func (m *Muxer) jpegPayload(trackID byte, packet *rtp.Packet) []byte {
 	codec := m.codecs[trackID]
 	clock := &m.jpeg[trackID]
 	nominal := codec.ClockRate / 25
-	now := time.Since(processStart)
-	if m.now != nil {
-		now = m.now()
-	}
+	now := m.elapsed()
 	decodeTime := m.dts[trackID]
 	if clock.seen {
 		delta := jpegDelta(packet.Timestamp-m.pts[trackID], now-clock.at, codec.ClockRate)

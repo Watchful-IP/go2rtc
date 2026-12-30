@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"testing"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/pion/rtp"
@@ -105,4 +106,52 @@ func TestAPauseLeavesSoundAndPictureTogether(t *testing.T) {
 		second := float64(m.dts[1]) / float64(tracks[1].ClockRate)
 		require.InDelta(t, first, second, 0.2, name)
 	}
+}
+
+// play muxes one picture per step, each arriving wait after the last, and returns the
+// length of the result in seconds.
+func play(codecs []*core.Codec, wait time.Duration, stamps []uint32) float64 {
+	var now time.Duration
+	m := &Muxer{now: func() time.Duration { return now }}
+	for _, codec := range codecs {
+		m.AddTrack(codec)
+	}
+	for _, stamp := range stamps {
+		m.GetPayload(0, &rtp.Packet{Header: rtp.Header{Timestamp: stamp}, Payload: []byte{0, 0, 0, 1, 0x65}})
+		now += wait
+	}
+	return float64(m.dts[0]) / second
+}
+
+func stampsStepping(count int, step uint32) []uint32 {
+	stamps := make([]uint32, count)
+	for i := range stamps {
+		stamps[i] = 1<<31 + uint32(i)*step
+	}
+	return stamps
+}
+
+func TestASlowCameraWithUnusableTimestampsKeepsRealTime(t *testing.T) {
+	for name, step := range map[string]uint32{"repeated": 0, "backwards": 1<<32 - 3600, "far ahead": 15 * second, "reset": 1 << 30} {
+		for _, codec := range []string{core.CodecH264, core.CodecH265} {
+			got := play([]*core.Codec{video(codec)}, time.Second, stampsStepping(121, step))
+			require.InDelta(t, 120, got, 0.1, "%s %s", name, codec)
+		}
+	}
+}
+
+func TestGoodTimestampsAreUsedHoweverPicturesArrive(t *testing.T) {
+	got := play([]*core.Codec{video(core.CodecH264)}, 700*time.Millisecond, stampsStepping(121, second))
+	require.InDelta(t, 120, got, 0.1)
+}
+
+func TestReorderedPicturesDoNotAddArrivalTime(t *testing.T) {
+	stamps := []uint32{1 << 31, 1<<31 + 10800, 1<<31 + 3600, 1<<31 + 7200}
+	got := play([]*core.Codec{video(core.CodecH264)}, 40*time.Millisecond, stamps)
+	require.Less(t, got, 0.2)
+}
+
+func TestALongOutageWithUnusableTimestampsAddsNoTime(t *testing.T) {
+	got := play([]*core.Codec{video(core.CodecH264)}, 11*time.Second, stampsStepping(3, 0))
+	require.Less(t, got, 0.01)
 }
